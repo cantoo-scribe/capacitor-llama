@@ -21,6 +21,7 @@ Pod::Spec.new do |s|
   s.homepage = package['repository']['url']
   s.author = package['author']
   s.source = { :git => package['repository']['url'], :tag => s.version.to_s }
+  s.static_framework = true
   s.source_files = 'ios/Sources/**/*.{swift,h,m,mm,hpp}'
   s.vendored_frameworks = "ios/Sources/CapacitorLlamaPlugin/capllama.xcframework"
   s.prepare_command = <<-SCRIPT
