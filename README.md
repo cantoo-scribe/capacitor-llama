@@ -9,6 +9,42 @@ npm i @cantoo/capacitor-llama
 npx cap sync
 ```
 
+## Electron
+
+Electron has no native plugin bridge, so this package ships the two files needed to expose the plugin
+to the renderer: a main process setup that maps the plugin methods to `ipcMain` handlers, and a preload
+script that turns those handlers back into the Capacitor plugin API on `window.CapacitorCustomPlatform`.
+
+In your Electron main process:
+
+```js
+const { BrowserWindow, app } = require('electron')
+const { setupCapacitorElectronPlugins } = require('@cantoo/capacitor-llama/electron/setupCapacitorPlugins')
+
+app.whenReady().then(() => {
+  new BrowserWindow({
+    webPreferences: {
+      preload: require.resolve('@cantoo/capacitor-llama/electron/preload.js'),
+    },
+  })
+
+  setupCapacitorElectronPlugins()
+})
+```
+
+If your app already has its own preload script, require this one from it instead of passing it to
+`webPreferences.preload`, since Electron only accepts a single preload script per window:
+
+```js
+require('@cantoo/capacitor-llama/electron/preload.js')
+```
+
+The preload works with `contextIsolation` both enabled (it exposes the api through `contextBridge`)
+and disabled (it assigns it to `window` directly). If you scaffolded your app with
+`@capacitor-community/electron`, this preload replaces the generated `src/rt/electron-rt.ts`, which
+does the same job for the plugins listed in `src/rt/electron-plugins.js` — don't run both, since they
+would try to expose `CapacitorCustomPlatform` twice.
+
 ## API
 
 <docgen-index>
@@ -190,7 +226,9 @@ Removes all listeners
 
 Construct a type with a set of properties K of type T
 
-<code>{ [P in K]: T; }</code>
+<code>{
+ [P in K]: T;
+ }</code>
 
 
 #### ContextParams
@@ -209,7 +247,9 @@ Construct a type with the properties of T except for those in type K.
 
 From T, pick a set of properties whose keys are in the union K
 
-<code>{ [P in K]: T[P]; }</code>
+<code>{
+ [P in K]: T[P];
+ }</code>
 
 
 #### Exclude
