@@ -292,7 +292,7 @@ From T, pick a set of properties whose keys are in the union K
 
 #### LlamaOAICompatibleMessage
 
-<code>{ // TODO: which values are valid? role: string; // 'user' | 'prompt' | 'model'; content?: string; }</code>
+<code>{ role: 'user' | 'system' | 'assistant'; content?: string; }</code>
 
 
 #### CompletionResponseFormat
