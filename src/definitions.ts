@@ -52,13 +52,12 @@ export type CompletionResponseFormat = {
 };
 
 export type LlamaOAICompatibleMessage = {
-  // TODO: which values are valid?
-  role: string; // 'user' | 'prompt' | 'model';
+  role: 'user' | 'system' | 'assistant';
   content?: string;
 };
 
 export type NativeLlamaChatMessage = {
-  role: string;
+  role: 'user' | 'system' | 'assistant';
   content: string;
 };
 

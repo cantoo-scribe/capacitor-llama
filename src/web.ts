@@ -95,26 +95,10 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
       abort = true;
     };
     if (options.params.messages?.length) {
-      const history = options.params.messages
-        .map((message) => {
-          const messageContent = message.content || '';
-          if (message.role === 'prompt' || message.role === 'system') {
-            return {
-              role: 'system' as const,
-              content: messageContent,
-            };
-          } else if (message.role === 'model') {
-            return {
-              role: 'assistant' as const,
-              content: messageContent,
-            };
-          }
-          return {
-            role: 'user' as const,
-            content: messageContent,
-          };
-        })
-        .filter((m) => !!m);
+      const history = options.params.messages.map((message) => ({
+        role: message.role,
+        content: message.content || '',
+      }));
       // 'system' | 'user' | 'assistant'
       result = await wllama
         .createChatCompletion(history, {

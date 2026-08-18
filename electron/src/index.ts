@@ -55,17 +55,12 @@ export class ElectronLlama implements CapacitorLlamaPlugin {
       const history = params.messages
         .map((message) => {
           const messageContent = message.content || '';
-          if (message.role === 'user') {
+          if (message.role === 'user' || message.role === 'system') {
             return {
-              type: 'user' as const,
+              type: message.role,
               text: messageContent,
             };
-          } else if (message.role === 'prompt' || message.role === 'system') {
-            return {
-              type: 'system' as const,
-              text: messageContent,
-            };
-          } else if (message.role === 'model') {
+          } else if (message.role === 'assistant') {
             return {
               type: 'model' as const,
               response: [messageContent],
@@ -85,6 +80,11 @@ export class ElectronLlama implements CapacitorLlamaPlugin {
           minP: params.min_p,
           topK: params.top_k,
           topP: params.top_p,
+          repeatPenalty: {
+            penalty: params.penalty_repeat,
+            frequencyPenalty: params.penalty_freq,
+            presencePenalty: params.penalty_present,
+          },
           onTextChunk: (text) => {
             this.onTokenListeners.forEach((listener) => {
               // TODO: add completion_probabilities
@@ -116,6 +116,12 @@ export class ElectronLlama implements CapacitorLlamaPlugin {
       topK: params.top_k,
       topP: params.top_p,
       tokenBias: customBias,
+      repeatPenalty: {
+        penalty: params.penalty_repeat,
+        frequencyPenalty: params.penalty_freq,
+        presencePenalty: params.penalty_present,
+        punishTokens: [],
+      },
     };
     const tokens = context.model.tokenize(params.prompt);
     const iterator = sequence.evaluateWithMetadata(tokens, metadataOptions, evalOptions);
