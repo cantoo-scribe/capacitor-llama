@@ -40,6 +40,10 @@ struct completion_token_output
     int32_t request_id = -1;  // Request ID for parallel processing
 };
 
+// Top n_probs tokens by model probability (softmax over the logits).
+// The sampler candidate list is not used: top-k / top-p / min-p shrink it below n_probs.
+std::vector<completion_token_output::token_prob> top_token_probs(llama_context * ctx, int idx, int32_t n_probs);
+
 struct completion_chat_output
 {
   std::string content;

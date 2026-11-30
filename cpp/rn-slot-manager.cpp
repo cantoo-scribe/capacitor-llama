@@ -890,11 +890,7 @@ void llama_rn_slot_manager::sample_and_callback() {
 
                 const int32_t n_probs = slot.params->sampling.n_probs;
                 if (n_probs > 0) {
-                  llama_token_data_array cur_p = *common_sampler_get_candidates(slot.ctx_sampling, true);
-                  for (size_t i = 0; i < std::min(cur_p.size, (size_t)n_probs); ++i)
-                  {
-                      token_output.probs.push_back({cur_p.data[i].id, cur_p.data[i].p});
-                  }
+                    token_output.probs = top_token_probs(parent_ctx->ctx, slot.i_batch, n_probs);
                 }
 
                 slot.generated_tokens.push_back(new_token_id);

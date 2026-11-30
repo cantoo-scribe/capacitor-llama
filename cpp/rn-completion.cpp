@@ -5,7 +5,9 @@
 #include "rn-common.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <limits>
 
 // Include multimodal support
 #include "tools/mtmd/mtmd.h"
@@ -13,6 +15,66 @@
 #include "tools/mtmd/clip.h"
 
 namespace rnllama {
+
+std::vector<completion_token_output::token_prob> top_token_probs(llama_context * ctx, int idx, int32_t n_probs) {
+    std::vector<completion_token_output::token_prob> result;
+    if (ctx == nullptr || n_probs <= 0) {
+        return result;
+    }
+
+    const float * logits = llama_get_logits_ith(ctx, idx);
+    if (logits == nullptr) {
+        return result;
+    }
+
+    const llama_token * sampled_ids = llama_get_sampled_candidates_ith(ctx, idx);
+    const int n_logits = static_cast<int>(llama_get_sampled_logits_count_ith(ctx, idx));
+    if (n_logits <= 0) {
+        return result;
+    }
+
+    std::vector<llama_token_data> cur(static_cast<size_t>(n_logits));
+    if (sampled_ids != nullptr) {
+        for (int i = 0; i < n_logits; ++i) {
+            cur[static_cast<size_t>(i)] = llama_token_data{sampled_ids[i], logits[i], 0.0f};
+        }
+    } else {
+        for (int token_id = 0; token_id < n_logits; ++token_id) {
+            cur[static_cast<size_t>(token_id)] = llama_token_data{token_id, logits[token_id], 0.0f};
+        }
+    }
+
+    size_t n_top = static_cast<size_t>(n_probs);
+    if (n_top > cur.size()) {
+        n_top = cur.size();
+    }
+
+    std::partial_sort(cur.begin(), cur.begin() + n_top, cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit;
+    });
+
+    const float max_l = cur[0].logit;
+    if (!std::isfinite(max_l)) {
+        return result;
+    }
+
+    double cum_sum = 0.0;
+    for (const auto & token : cur) {
+        cum_sum += std::exp(static_cast<double>(token.logit) - static_cast<double>(max_l));
+    }
+    if (!(cum_sum > 0.0) || !std::isfinite(cum_sum)) {
+        return result;
+    }
+
+    result.reserve(n_top);
+    for (size_t i = 0; i < n_top; ++i) {
+        const float prob = static_cast<float>(
+            std::exp(static_cast<double>(cur[i].logit) - static_cast<double>(max_l)) / cum_sum
+        );
+        result.push_back({cur[i].id, prob});
+    }
+    return result;
+}
 
 // Constructor
 llama_rn_context_completion::llama_rn_context_completion(llama_rn_context* parent)
@@ -319,11 +381,7 @@ completion_token_output llama_rn_context_completion::nextToken()
 
         const int32_t n_probs = parent_ctx->params.sampling.n_probs;
         if (n_probs > 0) {
-          llama_token_data_array cur_p = *common_sampler_get_candidates(ctx_sampling, true);
-          for (size_t i = 0; i < std::min(cur_p.size, (size_t)n_probs); ++i)
-          {
-              result.probs.push_back({cur_p.data[i].id, cur_p.data[i].p});
-          }
+            result.probs = top_token_probs(parent_ctx->ctx, -1, n_probs);
         }
 
         if (llama_vocab_is_eog(vocab, new_token_id)) {
