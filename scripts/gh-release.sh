@@ -2,7 +2,7 @@
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # VERSION=$(node -p "require('$ROOT_DIR/package.json').version")
-VERSION=0.0.3
+VERSION=0.0.4
 TAG="v${VERSION}"
 
 # android release
