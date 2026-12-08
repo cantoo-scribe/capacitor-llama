@@ -21,9 +21,73 @@
         <button id="sendMessage" onclick="completion()">Send</button>
       </div>
     </div>
+    <details id="conformance" class="conformance">
+      <summary>Conformance</summary>
+      <div class="conformance-form">
+        <label>
+          Language
+          <select id="confLang">
+            <option value="fr">fr</option>
+            <option value="en">en</option>
+            <option value="pt">pt</option>
+          </select>
+        </label>
+        <label>
+          Model (url on web, absolute path on electron/native)
+          <input id="confModel" type="text" />
+        </label>
+        <label>
+          n_threads
+          <input id="confThreads" type="number" min="1" value="1" />
+        </label>
+        <label>
+          n_gpu_layers (empty = platform default)
+          <input id="confGpuLayers" type="number" min="0" placeholder="platform default" />
+        </label>
+        <label>
+          Latency runs (0 = skip; 1 warm-up run is added)
+          <input id="confRuns" type="number" min="0" value="20" />
+        </label>
+        <button id="confRun" type="button">Run conformance</button>
+        <button id="confDownload" type="button" disabled>Download JSON</button>
+      </div>
+      <pre id="confOutput" class="conformance-output"></pre>
+    </details>
     <script src="./js/example.js" type="module"></script>
+    <script src="./js/conformance.js" type="module"></script>
   </body>
   <style>
+    /* Conformance */
+    .conformance {
+      padding: 10px;
+    }
+
+    .conformance-form {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-top: 10px;
+    }
+
+    .conformance-form label {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .conformance-form input,
+    .conformance-form select,
+    .conformance-form button {
+      padding: 10px;
+    }
+
+    .conformance-output {
+      max-height: 60vh;
+      overflow: auto;
+      white-space: pre-wrap;
+      font-size: 12px;
+    }
+
     /* Chat container styling */
     .chat-container {
       display: flex;

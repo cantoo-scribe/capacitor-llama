@@ -45,6 +45,19 @@ and disabled (it assigns it to `window` directly). If you scaffolded your app wi
 does the same job for the plugins listed in `src/rt/electron-plugins.js` — don't run both, since they
 would try to expose `CapacitorCustomPlatform` twice.
 
+## Architecture decisions
+
+Design decisions are recorded as ADRs in [`docs/adr`](docs/adr/README.md):
+
+- [0001. Web backend on wllama 4.0.0](docs/adr/0001-web-backend-wllama-4.md)
+- [0002. Cross-platform contract for raw-prompt completion](docs/adr/0002-cross-platform-completion-contract.md)
+- [0003. Masked post-sampling probabilities on web](docs/adr/0003-masked-post-sampling-probabilities-on-web.md)
+- [0004. Context lifecycle on web and Electron](docs/adr/0004-context-lifecycle.md)
+- [0005. Electron IPC surface and event bridge](docs/adr/0005-electron-ipc-surface-and-bridge.md)
+
+Open work (native contract gaps, upstream reports, known limitations) is tracked in
+[`docs/follow-ups.md`](docs/follow-ups.md).
+
 ## API
 
 <docgen-index>
@@ -73,6 +86,13 @@ would try to expose `CapacitorCustomPlatform` twice.
 initContext(options: ContextParams & { id: number; }) => Promise<NativeLlamaContext>
 ```
 
+Load a model and create a context for it under `id`.
+
+Ids are unique per live context: calling `initContext` with an id that is in use before `releaseContext`
+rejects with "Context already exists" on every platform, without loading anything (on web and Electron, also
+while a previous `initContext` with that id is still loading). After `releaseContext`, the id can be reused.
+If loading fails, nothing stays loaded and the id is free.
+
 | Param         | Type                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **`options`** | <code><a href="#omit">Omit</a>&lt;<a href="#nativecontextparams">NativeContextParams</a>, 'cache_type_k' \| 'cache_type_v' \| 'pooling_type'&gt; & { cache_type_k?: 'f16' \| 'f32' \| 'q8_0' \| 'q4_0' \| 'q4_1' \| 'iq4_nl' \| 'q5_0' \| 'q5_1'; cache_type_v?: 'f16' \| 'f32' \| 'q8_0' \| 'q4_0' \| 'q4_1' \| 'iq4_nl' \| 'q5_0' \| 'q5_1'; pooling_type?: 'none' \| 'mean' \| 'cls' \| 'last' \| 'rank'; } & { id: number; }</code> |
@@ -87,6 +107,63 @@ initContext(options: ContextParams & { id: number; }) => Promise<NativeLlamaCont
 ```typescript
 completion(options: { id: number; params: CompletionParams; }) => Promise<NativeCompletionResult>
 ```
+
+Generate a completion from `params.messages` (chat) or from `params.prompt` (raw prompt).
+
+The raw-prompt path follows the same contract on every platform (reference: android/iOS); the
+values may differ between backends, the shape and semantics do not:
+
+- **C1** `completion_probabilities` is always present; `[]` when `n_probs` is 0 or undefined,
+  otherwise one entry per generated step.
+- **C2** `probs` is the softmax over the full vocabulary before sampling, sorted by `prob` descending,
+  `min(n_probs, n_vocab)` items, each in [0, 1].
+- **C3** `text` is the concatenation of the generated pieces (no separators); `content === text` on a
+  normal finish.
+- **C4** `n_predict` undefined means no limit (until end of generation, end of context or stop).
+- **C5** An empty prompt `''` generates from a start token (end-of-turn, else BOS), without error, and
+  returns probabilities.
+- **C6** A prompt that does not fit in `n_ctx` rejects: nothing is truncated silently. **The consumer
+  must fit the prompt (plus `n_predict`) in `n_ctx`.**
+- **C7** When an end-of-generation token is sampled, the step is included in
+  `completion_probabilities` as `{ content: '', probs }`, nothing is added to `text`, and it is not
+  sent through `onToken`.
+- **C8** `onToken` events carry `completion_probabilities` only when `n_probs &gt; 0`.
+- **C9** The prompt is tokenized like native: BOS added when the model asks for it, special-token text
+  parsed.
+- **C10** `stopCompletion()` makes the pending `completion` resolve (not reject) with what was
+  generated so far.
+
+Accepted exceptions:
+
+- **web** C2: when `n_probs &gt; 0`, the probabilities come from a masked post-sampling mode (wllama
+  cannot serialize pieces that are not valid UTF-8): those tokens (192 for GPT-2, partial-byte pieces,
+  mostly the starts of accented letters) are excluded and the rest renormalized. With the neutral
+  sampler chain used then, "post-sampling" equals pre-sampling minus the masked tokens: the order is
+  unchanged and every `prob` is scaled by `1 / (1 - m)`, `m` being the masked mass of that step. In the
+  measured GPT-2 runs `m` was negligible (web and Electron agree to 4 digits, e.g. French
+  `'Le chat est'` → `' un'` 0.1309), but it can grow when a partial-byte token is likely, so absolute
+  thresholds may differ slightly from native. The sampling params (`temperature`, `top_k`, `top_p`, `min_p`,
+  penalties) and `logit_bias` are **ignored**: the next token is sampled from the full (masked)
+  distribution with temperature 1. With `n_probs` 0 or undefined they are applied.
+- **web** C6: llama.cpp pads `n_ctx` (64 is rounded up to 256), so the rejection happens only above the
+  padded size. Consumers must still fit the prompt into the `n_ctx` they asked for.
+- **electron** C2: probabilities are taken after the sampler chain and may be fewer than `n_probs`.
+- **electron** C6: the context is shifted silently instead of rejecting.
+- **electron** C9: no BOS is added and special-token text is not parsed.
+- **electron** `tok_str`: special tokens are rendered as `''` and partial bytes as U+FFFD.
+
+Known native (android/iOS) gaps, follow-ups not fixed yet:
+
+- C6: a prompt that does not fit is truncated (context shift) or flagged `context_full` instead of
+  rejecting. **Consumers must not rely on the C6 rejection on mobile.**
+- C5: likely broken on models without BOS such as GPT-2 (the empty prompt decodes nothing).
+- `content` is absent from the result after `stopCompletion`.
+- `n_probs` persists between calls when a later call omits it.
+
+Native-only fields (`timings`, `stopped_*`, `interrupted`, …) are not part of the contract.
+
+One completion at a time per context: concurrent calls on the same context are unsupported on every
+platform. On web and Electron, `stopCompletion()` targets the latest one (not verified on native).
 
 | Param         | Type                                                                                   |
 | ------------- | -------------------------------------------------------------------------------------- |
@@ -116,6 +193,13 @@ stopCompletion(options: { id: number; }) => Promise<void>
 releaseContext(options: { id: number; }) => Promise<void>
 ```
 
+Release the context `id` and free its model.
+
+On web and Electron: a pending completion resolves with what was generated so far (C10); concurrent calls on
+the same id resolve together, once the model is freed; on an id whose `initContext` is still loading, waits for
+it and releases the context if it was created. An in-flight load is not cancelled: the release waits for the
+whole load (on web, including the model download).
+
 | Param         | Type                         |
 | ------------- | ---------------------------- |
 | **`options`** | <code>{ id: number; }</code> |
@@ -128,6 +212,11 @@ releaseContext(options: { id: number; }) => Promise<void>
 ```typescript
 releaseAllContexts() => Promise<void>
 ```
+
+Release every context. On web and Electron, it also waits for the releases already in progress, and contexts
+whose `initContext` is still loading are released once it settles, so that nothing released or loaded before the
+call stays loaded afterwards. An in-flight load is not cancelled: this waits for the whole load (on web,
+including the model download).
 
 --------------------
 
@@ -257,22 +346,35 @@ From T, pick a set of properties whose keys are in the union K
 
 #### NativeContextParams
 
-<code>{ /** * For **android**, **iOS** and **electron** the `model` is an absolute path. Example: `/path/to/my-model.gguf` * * For **web** the `model` is an url. Example: https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q5_K_S.gguf */ model: string; /** * **Note: This option is available only on web.** * * Controls whether to load the model from the browser cache. * * - If `true` (default), the model manager first tries to load the model from cache. * If it's not cached, it will download the model and cache it for future use. * * - If `false`, the model will always be downloaded, ignoring any cached versions. */ readFromCache?: boolean; /** * Chat template to override the default one from the model. */ chat_template?: string; reasoning_format?: string; is_model_asset?: boolean; use_progress_callback?: boolean; n_ctx?: number; n_batch?: number; n_ubatch?: number; n_threads?: number; /** * Number of layers to store in VRAM (Currently only for iOS) */ n_gpu_layers?: number; /** * Skip GPU devices (iOS only) */ no_gpu_devices?: boolean; /** * Enable flash attention, only recommended in GPU device (Experimental in llama.cpp) */ flash_attn?: boolean; /** * KV cache data type for the K (Experimental in llama.cpp) */ cache_type_k?: string; /** * KV cache data type for the V (Experimental in llama.cpp) */ cache_type_v?: string; use_mlock?: boolean; use_mmap?: boolean; vocab_only?: boolean; /** * Single LoRA adapter path */ lora?: string; /** * Single LoRA adapter scale */ lora_scaled?: number; /** * LoRA adapter list */ lora_list?: { path: string; scaled?: number }[]; rope_freq_base?: number; rope_freq_scale?: number; pooling_type?: number; // Embedding params embedding?: boolean; embd_normalize?: number; }</code>
+<code>{ /** * For **android**, **iOS** and **electron** the `model` is an absolute path. Example: `/path/to/my-model.gguf` * * For **web** the `model` is either an url or a `Blob` containing the GGUF file. * Example: https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q5_K_S.gguf * * A `Blob` is only supported on **web**: native platforms require a string path. */ model: string | Blob; /** * **Note: This option is available only on web.** * * URLs of the wllama wasm files, to self-host them instead of loading them from a CDN. They must come * from the same wllama version as the one this plugin depends on. * * - `wasm`: URL of `@wllama/wllama/esm/wasm/wllama.wasm`. * - `compatWasm`: URL of `@wllama/wllama-compat/wasm/wllama.wasm`, used on browsers without JSPI or * wasm relaxed SIMD, such as Safari. When absent, it is loaded from the jsdelivr CDN. * * Defaults to the jsdelivr CDN of the same wllama version. */ wasmPaths?: { wasm: string; compatWasm?: string }; /** * **Note: This option is available only on web.** * * Controls whether to load the model from the browser cache. * * - If `true` (default), the model manager first tries to load the model from cache. * If it's not cached, it will download the model and cache it for future use. * * - If `false`, the model will always be downloaded, ignoring any cached versions. */ readFromCache?: boolean; /** * Chat template to override the default one from the model. */ chat_template?: string; reasoning_format?: string; is_model_asset?: boolean; use_progress_callback?: boolean; n_ctx?: number; n_batch?: number; n_ubatch?: number; n_threads?: number; /** * Number of layers to store in VRAM (iOS, web and electron). * * On **web**, undefined offloads all layers to WebGPU when available; `0` runs on the CPU only. * * On **electron**, it is node-llama-cpp's `gpuLayers` (undefined: node-llama-cpp's default, `auto`). */ n_gpu_layers?: number; /** * Skip GPU devices (iOS only) */ no_gpu_devices?: boolean; /** * Enable flash attention, only recommended in GPU device (Experimental in llama.cpp) */ flash_attn?: boolean; /** * KV cache data type for the K (Experimental in llama.cpp) */ cache_type_k?: string; /** * KV cache data type for the V (Experimental in llama.cpp) */ cache_type_v?: string; use_mlock?: boolean; use_mmap?: boolean; vocab_only?: boolean; /** * Single LoRA adapter path */ lora?: string; /** * Single LoRA adapter scale */ lora_scaled?: number; /** * LoRA adapter list */ lora_list?: { path: string; scaled?: number }[]; rope_freq_base?: number; rope_freq_scale?: number; pooling_type?: number; // Embedding params embedding?: boolean; embd_normalize?: number; }</code>
 
 
 #### NativeCompletionResult
 
-<code>{ /** * Original text (Ignored reasoning_content / tool_calls) */ text: string; /** * Reasoning content (parsed for reasoning model) */ reasoning_content: string; /** * Content text (Filtered text by reasoning_content / tool_calls) */ content: string; completion_probabilities?: NativeCompletionTokenProb[]; }</code>
+Result of `completion`. See `completion` for the cross-platform contract (C1–C10) of the raw-prompt
+path.
+
+<code>{ /** * Original text (Ignored reasoning_content / tool_calls). * * Raw prompt: the concatenation of the generated pieces, without separators and without the piece of * an end-of-generation token (C3, C7). */ text: string; /** * Reasoning content (parsed for reasoning model) */ reasoning_content: string; /** * Content text (Filtered text by reasoning_content / tool_calls). * * Raw prompt: equal to `text` on a normal finish (C3). */ content: string; /** * Raw prompt: always present; `[]` when `n_probs` is 0 or undefined, otherwise one entry per generated * step, including a final end-of-generation step (C1, C7). */ completion_probabilities?: NativeCompletionTokenProb[]; }</code>
 
 
 #### NativeCompletionTokenProb
+
+One generated step of a raw-prompt `completion` called with `n_probs &gt; 0`.
+
+- `content`: the piece of the generated token; `''` for an end-of-generation step (C7).
+- `probs`: the distribution of this step, sorted by `prob` descending, `min(n_probs, n_vocab)` items
+  (C2). On **web**, tokens whose piece is not valid UTF-8 on its own are excluded and the rest is
+  renormalized, so there are at most `min(n_probs, n_vocab - n_masked)` items (192 masked tokens for
+  GPT-2) and every `prob` is scaled by `1 / (1 - m)`, `m` being the masked mass of that step (see the
+  web C2 exception in `completion`). On **electron**, the probabilities are taken after the sampler chain
+  and may be fewer than `n_probs`.
 
 <code>{ content: string; probs: NativeCompletionTokenProbItem[]; }</code>
 
 
 #### NativeCompletionTokenProbItem
 
-<code>{ tok_str: string; prob: number; }</code>
+<code>{ /** * Piece of the candidate token. On **android**, **iOS** and **web**, special tokens are rendered as their * text (e.g. `&lt;|endoftext|&gt;`) and a one-byte piece that is not valid UTF-8 on its own is rendered * `byte: \xNN` (lowercase hex). On **electron** (accepted exception), special tokens are rendered as `''` * and pieces that are not valid UTF-8 on their own as U+FFFD. */ tok_str: string; /** * Probability of the candidate, in [0, 1]. */ prob: number; }</code>
 
 
 #### CompletionParams

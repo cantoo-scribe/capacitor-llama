@@ -27,6 +27,58 @@ function deepClone(object) {
 const pluginInstanceRegistry = {};
 const config = {};
 
+/**
+ * The main-side event handlers, one per (webContents, class, event type): `webContents.id` -> key `<class>-<type>` ->
+ * promise of the `PluginListenerHandle` returned by the plugin. A renderer reload runs the preload again in the same
+ * webContents and re-sends `event-add-<class>`, which reuses the existing handler; the handlers of a webContents are
+ * removed from the plugin when it is destroyed.
+ */
+const bridgeListeners = new Map();
+
+function addBridgeListener(classKey, sender, type) {
+  if (sender.isDestroyed()) return;
+
+  let senderListeners = bridgeListeners.get(sender.id);
+  if (!senderListeners) {
+    senderListeners = new Map();
+    bridgeListeners.set(sender.id, senderListeners);
+    sender.once('destroyed', () => removeBridgeListeners(sender.id));
+  }
+
+  const key = `${classKey}-${type}`;
+  if (senderListeners.has(key)) return;
+
+  const eventHandler = (...data) => {
+    if (!sender.isDestroyed()) sender.send(`event-${classKey}-${type}`, ...data);
+  };
+  const handle = Promise.resolve()
+    .then(() => pluginInstanceRegistry[classKey].addListener(type, eventHandler))
+    .catch((error) => {
+      // Lets a later event-add retry.
+      if (senderListeners.get(key) === handle) senderListeners.delete(key);
+      console.error(error);
+    });
+  senderListeners.set(key, handle);
+}
+
+function removeBridgeListeners(senderId) {
+  const senderListeners = bridgeListeners.get(senderId);
+  if (!senderListeners) return;
+  bridgeListeners.delete(senderId);
+  for (const handle of senderListeners.values()) {
+    handle.then((listenerHandle) => listenerHandle?.remove()).catch((error) => console.error(error));
+  }
+}
+
+/** `removeAllListeners` drops every handler of the class from the plugin: forget them, so that event-add adds again. */
+function forgetBridgeListeners(classKey) {
+  for (const senderListeners of bridgeListeners.values()) {
+    for (const key of [...senderListeners.keys()]) {
+      if (key.startsWith(`${classKey}-`)) senderListeners.delete(key);
+    }
+  }
+}
+
 function setupCapacitorElectronPlugins() {
   for (const pluginKey of Object.keys(plugins)) {
     for (const classKey of Object.keys(plugins[pluginKey]).filter((className) => className !== 'default')) {
@@ -41,16 +93,11 @@ function setupCapacitorElectronPlugins() {
       for (const functionName of functionList) {
         if (functionName === 'addListener') {
           ipcMain.on(`event-add-${classKey}`, (event, type) => {
-            const eventHandler = (...data) => event.sender.send(`event-${classKey}-${type}`, ...data);
-
-            pluginInstanceRegistry[classKey].addListener(type, eventHandler);
-
-            ipcMain.once(`event-remove-${classKey}-${type}`, () => {
-              pluginInstanceRegistry[classKey].removeListener(type, eventHandler);
-            });
+            addBridgeListener(classKey, event.sender, type);
           });
         } else if (functionName === 'removeAllListeners') {
           ipcMain.on(`event-remove-all-listeners`, () => {
+            forgetBridgeListeners(classKey);
             pluginInstanceRegistry[classKey].removeAllListeners();
           });
         } else {
