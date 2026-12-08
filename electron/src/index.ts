@@ -10,6 +10,16 @@ import type {
   TokenCallback,
 } from '../../src/definitions';
 
+// eslint-disable-next-line @typescript-eslint/consistent-type-imports
+let nlc: typeof import('node-llama-cpp') | undefined;
+
+async function loadNLC() {
+  if (!nlc) {
+    nlc = await Function('return import("node-llama-cpp")')();
+  }
+  return nlc;
+}
+
 export class ElectronLlama implements CapacitorLlamaPlugin {
   // eslint-disable-next-line @typescript-eslint/consistent-type-imports
   contexts: Record<number, import('node-llama-cpp').LlamaContext> = {};
@@ -32,8 +42,7 @@ export class ElectronLlama implements CapacitorLlamaPlugin {
 
   async completion(options: { id: number; params: CompletionParams }): Promise<NativeCompletionResult> {
     const { id, params } = options;
-    // eslint-disable-next-line @typescript-eslint/consistent-type-imports
-    const nlc: typeof import('node-llama-cpp') = await Function('return import("node-llama-cpp")')();
+    const nlc = await loadNLC();
     const { LlamaChatSession, TokenBias } = nlc;
     const context = this.contexts[id];
 
@@ -162,8 +171,7 @@ export class ElectronLlama implements CapacitorLlamaPlugin {
   }
 
   async initContext(options: ContextParams & { id: number }): Promise<NativeLlamaContext> {
-    // eslint-disable-next-line @typescript-eslint/consistent-type-imports
-    const nlc: typeof import('node-llama-cpp') = await Function('return import("node-llama-cpp")')();
+    const nlc = await loadNLC();
     const { getLlama } = nlc;
     const llama = await getLlama();
     const model = await llama.loadModel({
