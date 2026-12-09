@@ -61,30 +61,33 @@ window.downloadModel = async () => {
 let context
 // @ts-ignore
 window.loadModel = async () => {
-  const result = await Filesystem.getUri({
-    path: models[modelName].path,
-    directory,
-  })
-  const modelPath = result.uri.split('file://').pop()
-
   const releaseBtn = document.getElementById('loadModel')
   if (!(releaseBtn instanceof HTMLButtonElement)) {
     console.error('release btn not found')
     return
   }
-  if (!modelPath) {
-    console.error('Invalid model uri: ', result.uri)
-    return
+  /** @type {string | undefined} */
+  let modelPath
+  if (platform === 'web') {
+    // On web, the plugin downloads the model from the url and keeps it in wllama's browser cache.
+    // The Filesystem web implementation only returns a virtual path (e.g. /DATA/...) that cannot be fetched.
+    modelPath = models[modelName].url
+  } else {
+    const result = await Filesystem.getUri({
+      path: models[modelName].path,
+      directory,
+    })
+    modelPath = result.uri.split('file://').pop()
+    if (!modelPath) {
+      console.error('Invalid model uri: ', result.uri)
+      return
+    }
   }
   console.log('model path: ', modelPath)
   try {
   context = await LlamaContext.from({
-    // for ios and android
+    // ios and android: absolute path; electron: absolute path (e.g. /path/to/model.gguf); web: url or Blob
     model: modelPath,
-    // for electron
-    // model: /path/to/model.gguf,
-    // for browser
-    // model: models[modelName].url,
     // use_mlock: true,
     n_ctx: 512,
     n_gpu_layers: 0,
@@ -265,7 +268,8 @@ window.releaseModel = async () => {
       showBtn('downloadModel')
     }
   
-  } else if (platform === 'electron') {
+  } else if (platform === 'electron' || platform === 'web') {
+    // electron loads from an absolute path; web downloads the model itself when loading it
     hideBtn('downloadModel')
   }
 })()
