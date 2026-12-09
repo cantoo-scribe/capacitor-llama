@@ -4,6 +4,17 @@
 Android/iOS (native llama.cpp), web (wllama 4) and Electron (node-llama-cpp). Its main consumer is Cantoo Scribe's
 word prediction (raw-prompt `completion` with `n_probs`, `n_ctx: 64`, a cancel on almost every keystroke).
 
+## Platform guides
+
+Before changing a path below, read its guide (files, rules, verification, gotchas, example app):
+
+| Path                                                         | Guide                                     |
+| ------------------------------------------------------------ | ----------------------------------------- |
+| `src/web.ts` (wllama backend)                                | [web.md](docs/platforms/web.md)           |
+| `electron/**` (node-llama-cpp backend, IPC bridge)           | [electron.md](docs/platforms/electron.md) |
+| `android/**`, `ios/**`, `cpp/**`, `scripts/**`, `install/**` | [native.md](docs/platforms/native.md)     |
+| `src/definitions.ts`, when the API or the contract changes   | all three                                 |
+
 The "why" lives in [`docs/adr/`](docs/adr/README.md). Read the matching ADR before changing that area:
 
 - web backend, `wasmPaths`, model loading → ADR 0001
@@ -12,46 +23,32 @@ The "why" lives in [`docs/adr/`](docs/adr/README.md). Read the matching ADR befo
 - `initContext` / `releaseContext` / `stopCompletion`, ids, `LlamaContext` → ADR 0004
 - Electron plugin class, `setupCapacitorPlugins.js`, `preload.js`, example-app Electron version → ADR 0005
 
-Known gaps and open work: [`docs/follow-ups.md`](docs/follow-ups.md). Add an entry there for any gap you leave.
+Known gaps: [`docs/follow-ups.md`](docs/follow-ups.md); add an entry for any gap you leave.
 
 ## Layout
 
 - `src/definitions.ts`: the public API (`CapacitorLlamaPlugin`) and its types. Its JSDoc is the contract.
 - `src/CapacitorLlama.ts`: `registerPlugin`; memoized lazy web loader, Electron via `CapacitorCustomPlatform`.
 - `src/LlamaContext.ts`: the high-level wrapper consumers use (reserves ids, wires `onToken`, orders stop/release).
-- `src/web.ts`: `CapacitorLlamaWeb` on `@wllama/wllama` (pinned `4.0.0`, same version as `@wllama/wllama-compat`).
-- `electron/src/index.ts`: `ElectronLlama` on node-llama-cpp, built to `electron/dist/plugin.js`.
-  `electron/setupCapacitorPlugins.js` (main) and `electron/preload.js` (renderer) are the shipped IPC bridge.
-- `android/`: Java plugin (`CapacitorLlamaPlugin.java` → `CapacitorLlama.java` → `LlamaContext.java`) and JNI
-  (`jni.cpp`). `ios/Sources/CapacitorLlamaPlugin/`: Swift plugin → `CAPLlama.mm` → `LlamaContext.mm`.
-- `cpp/`: llama.cpp mirror plus llama.rn-derived `rn-*` wrappers shared by Android and iOS (see `cpp/README.md`).
-- `install/download-native-artifacts.js` (postinstall): downloads the prebuilt Android `jniLibs` from a GitHub
-  release, checked against `install/native-artifacts.json`. iOS gets `capllama.xcframework` from the podspec.
-- `scripts/`: native builds (`build-android.sh`, `build-ios.sh`), llama.cpp sync (`bootstrap.sh`,
-  `patches/`), artifact release (`gh-release.sh`).
+- Platform code: see the table above; `cpp/` is the llama.cpp mirror shared by Android and iOS.
 - `example-app/`: Vite + Capacitor app linked to the plugin (`link:../`), with the conformance page
-  (`src/js/conformance.js`).
+  (`src/js/conformance.js`); run it per [`example-app/README.md`](example-app/README.md) and the guides. Root
+  eslint and prettier ignore it. Electron and native take an absolute GGUF path, prefilled from the git-ignored
+  `example-app/.env.local` (`VITE_LOCAL_MODELS_DIR=/absolute/path/to/models`; file names: `LOCAL_MODEL_FILES`).
 
 ## Commands
 
-Run from the repo root with yarn (scripts call `npm run` internally).
+Run from the repo root with yarn (scripts call `npm run` internally). Per-platform commands are in the guides.
 
 - `yarn build`: clean, docgen (rewrites the README API section), `tsc`, rollup, then `build-electron`.
-- `yarn build-electron`: Electron plugin only.
 - `yarn eslint`, `yarn prettier --check`: what you run after every TS/JS/Java change.
 - `yarn lint` / `npm run lint`: eslint + prettier + swiftlint. Install the `swiftlint` binary first
-  (`brew install swiftlint`): without it node-swiftlint exits 0 silently and the Swift lint never runs (how 0.1.8
-  shipped with a swiftlint error).
+  (`brew install swiftlint`): without it node-swiftlint exits 0 silently and skips Swift (0.1.8 shipped that way).
 - `yarn fmt`: autofix all three. Its `swiftlint --fix --format` re-indents whole Swift files: fix Swift lint by
   hand to keep diffs reviewable.
 - Typecheck without building: `yarn tsc --noEmit` and `yarn tsc --noEmit -p electron/tsconfig.json`.
-- `yarn verify:web` (= build), `yarn verify:android` (Gradle build + test), `yarn verify:ios` (xcodebuild).
-- `yarn buildLib:android`, `yarn buildLib:ios`: rebuild the native libraries from `cpp/` (NDK / Xcode).
-- Example app (`cd example-app`): `yarn start` (web, Vite), `yarn sync:android|ios|electron`,
-  `yarn open:android|ios|electron`.
 
-There is no unit test framework. Verification is lint + typecheck + build, plus the conformance page for runtime
-behaviour.
+No unit test framework: verification is lint + typecheck + build, plus the conformance page for runtime behaviour.
 
 ## Rules when changing code
 
@@ -59,79 +56,34 @@ behaviour.
 the JSDoc of `completion` in `src/definitions.ts`: that JSDoc is the single source of truth. A behaviour change
 updates the JSDoc, the matching check in `example-app/src/js/conformance.js` and, if it changes an expected
 exception, `example-app/README.md`. A change to `src/web.ts` or `electron/src/index.ts` keeps the conformance page
-green on that platform (`summary.failedUnexpected` empty; on web, sequence p95 ≤ 300 ms single-threaded).
+green on that platform (`summary.failedUnexpected` empty; web adds a latency bound, see its guide).
 
 **API surface.** A new or changed method touches every backend: `src/definitions.ts`, `src/web.ts`,
 `electron/src/index.ts`, `LlamaContext.ts` if wrapped, `CapacitorLlamaPlugin.java` (`@PluginMethod`) and
 `CapacitorLlamaPlugin.swift` (`pluginMethods`). Document it in JSDoc; the README between `<docgen-index>` /
 `<docgen-api>` markers is generated by `yarn docgen`, so edit the JSDoc and regenerate.
 
-**Electron prototype = IPC surface.** The bridge exposes every method of `ElectronLlama.prototype` to the renderer
-(TS `private` included). Keep the prototype equal to `CapacitorLlamaPlugin`: helpers are module-level functions
-taking the plugin as first argument (`getContext(plugin, id)`), state lives in instance fields. Import
-node-llama-cpp at runtime only through `Function('return import("node-llama-cpp")')()` (the bundle is CJS, the
-library ESM-only); use `import type` otherwise.
-
-**Context lifecycle (web and Electron).**
-
-- `initContext` rejects with `Context already exists` before the first `await` when the id is registered or in
-  `pendingInits`; a failed load frees everything and leaves the id free.
-- Unknown ids reject with `` `Context not found: ${id}` ``; `stopCompletion` on an unknown id is a no-op.
-- `releaseContext` aborts the pending completion (it resolves with its partial result, C10), unregisters, then
-  frees; concurrent releases share `pendingReleases`; `releaseAllContexts` also awaits `releasesInFlight`.
-- `releaseContext` on an initializing id frees the id and aborts the load before its first `await`; that
-  `initContext` rejects with `` `Context released while loading: ${id}` `` and registers nothing (check the signal
-  after the last `await`, before registering).
-- Electron: `setupCapacitorPlugins.js` records the context ids each `webContents` creates and releases them on
-  reload/navigation, renderer crash and close (renderers restart ids at 0); it relies on `releaseContext`
-  unregistering a loaded context, or freeing an initializing id, before its first `await`.
-- Electron uses one shared `Llama` per process (`getSharedLlama`); dispose models and contexts, never the `Llama`.
-- One completion per context; register the abort controller synchronously in `completion`.
+**Context lifecycle (web and Electron)** ([ADR 0004](docs/adr/0004-context-lifecycle.md); mechanism in each
+guide). `initContext` on an id that is registered or still initializing rejects with `Context already exists`; a
+failed load leaves the id free. Unknown ids reject with `` `Context not found: ${id}` ``; `stopCompletion` on an
+unknown id is a no-op. `releaseContext` on an initializing id frees the id at once and cancels the load, whose
+`initContext` rejects with `` `Context released while loading: ${id}` `` and registers nothing.
 
 **Caller params are read-only.** Copy before adjusting (`slice`, spread); `messages.pop()` on caller input was a
 past bug.
-
-**Web specifics.** With `n_probs > 0` the raw completion runs in masked post-sampling mode and ignores sampling
-params and `logit_bias` (ADR 0003); keep that until wllama serializes non-UTF-8 pieces. Build `detokenize` /
-`getVocab` from `tokenize(ids, { withPieces: true })`, since wllama's `detokenize` crashes on those pieces. On a
-failure after `new Wllama(...)`, `exit()` the instance. Bump `@wllama/wllama` and `@wllama/wllama-compat`
-together to the same exact version.
-
-**Native code.** Files in `cpp/` that mirror llama.cpp are synced by `scripts/bootstrap.sh` (symbols prefixed
-`LM_`/`lm_`); to patch one, edit it and add a patch under `scripts/patches/` so the next sync reapplies it. Apps
-use prebuilt binaries: a change in `cpp/` or `android/src/main/jni*.cpp` takes effect only after
-`yarn buildLib:*` and a new artifact release, whose tag (`v0.0.4`) is hard-coded in
-`install/download-native-artifacts.js`, `scripts/gh-release.sh` and `CantooCapacitorLlama.podspec`.
-
-**iOS sources cannot be built here.** The repo's `capllama.xcframework` has no binary slices (they come from the
-`v0.0.4` release) and the example app has no Pods. For a change in `ios/Sources`: keep it minimal, run swiftlint,
-and typecheck the Swift with `xcrun -sdk iphonesimulator swiftc -typecheck -target arm64-apple-ios15.0-simulator
--import-objc-header ios/Sources/CapacitorLlamaPlugin/CapacitorLlamaPlugin-Bridging-Header.h` against the
-prebuilt Capacitor/Cordova xcframeworks of `capacitor-swift-pm` (`-F` to their simulator slices; stubs mirroring
-Capacitor and `CAPLlama.h` if those are unavailable); typecheck the unchanged file too, to prove the setup. Real
-validation is Xcode on the example app (`yarn sync:ios`, `pod install`, xcframework from the release). Swift and
-`CAPLlama.mm`/`LlamaContext.mm` are compiled by the app's pod, so they ship with the npm package (no artifact
-release).
 
 ## Style
 
 - TypeScript strict in `src/`; `electron/tsconfig.json` is non-strict with `noImplicitAny`. ES2017 target.
 - Prettier (`@ionic/prettier-config`, 120 columns) and `@ionic/eslint-config`; `import type` for type-only imports.
 - JSDoc on the public API and on non-obvious state fields (see `pendingInits` in `src/web.ts`).
-- Conventional commits with a scope when useful (`feat(web)!:`, `fix:`); `chore: release X` is written by
-  release-it, which also runs lint and build.
-- Release with `GITHUB_TOKEN=$(gh auth token) npm run release -- minor|patch`: through npm, not yarn 1 (yarn sets
-  `npm_config_registry` to registry.yarnpkg.com and `npm whoami` fails), and with the increment explicit
-  (release-it does not read conventional commits).
+- Conventional commits with a scope when useful (`feat(web)!:`, `fix:`).
 
-## Example app
+## Release
 
-- Web: `yarn build` at the root, then `cd example-app && yarn start`; the model is a GGUF URL.
-- Electron and native take an absolute GGUF path. Prefill it with `example-app/.env.local` (git-ignored):
-  `VITE_LOCAL_MODELS_DIR=/absolute/path/to/models`; file names are in `LOCAL_MODEL_FILES` in `conformance.js`.
-- Electron: `yarn sync:electron` rewrites tracked files and installs the **published** plugin. Follow
-  `example-app/README.md`, section "Electron (testing this branch)": restore the files with `git checkout`,
-  symlink `electron/node_modules/@cantoo/capacitor-llama` to the repo root, check Electron is `31.4.0`.
-- Electron stays pinned to `31.4.0` in `example-app/electron/package.json` (Gatekeeper blocks 31.7.7); upgrade
-  only to a build that passes Gatekeeper.
-- Root eslint and prettier ignore `example-app/`.
+- `GITHUB_TOKEN=$(gh auth token) npm run release -- minor|patch`: npm, not yarn 1 (yarn sets `npm_config_registry`
+  to registry.yarnpkg.com and `npm whoami` fails); the increment is explicit (release-it ignores conventional
+  commits). release-it writes `chore: release X` and runs lint (needs the swiftlint binary) and build.
+- npm 2FA by passkey or security key (no OTP): release-it cannot publish. Add `--no-npm.publish`, then
+  `npm publish` from the release commit and approve the `npmjs.com/auth/cli/...` URL in the browser. Check with
+  `npm view @cantoo/capacitor-llama dist-tags --prefer-online` (0.2.0 got its tag and GitHub Release, no package).
