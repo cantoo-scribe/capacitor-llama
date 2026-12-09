@@ -4,6 +4,7 @@
 
 - `src/web.ts`: `CapacitorLlamaWeb` on `@wllama/wllama`, pinned to exactly `4.0.0`, the same version as
   `@wllama/wllama-compat`.
+- `src/CapacitorLlama.ts`: loads `src/web.ts` lazily, memoized (shared with Electron).
 
 ## Rules
 
@@ -13,15 +14,9 @@
 - Build `detokenize` / `getVocab` from `tokenize(ids, { withPieces: true })`.
 - On a failure after `new Wllama(...)`, `exit()` the instance.
 - Bump `@wllama/wllama` and `@wllama/wllama-compat` together to the same exact version.
-- Context lifecycle (contract in the root `AGENTS.md`; `electron/src/index.ts` uses the same mechanism):
-  - `initContext` checks `wllamas[id]` and `pendingInits` before its first `await`; a failed load frees everything.
-  - `releaseContext` aborts the pending completion (it resolves with its partial result, C10), unregisters, then
-    frees (`wllama.exit()`); concurrent releases share `pendingReleases`; `releaseAllContexts` also awaits
-    `releasesInFlight`.
-  - On an initializing id, `releaseContext` frees the id and aborts the load before its first `await`; the load
-    checks the signal after its last `await`, before registering.
-  - One completion per context; register its abort controller (`completionAbortControllers`) synchronously in
-    `completion`.
+- Context lifecycle (contract in the root `AGENTS.md`): state lives in `wllamas[id]`, `pendingInits`,
+  `pendingReleases`, `releasesInFlight` and `completionAbortControllers`. Releasing frees with `wllama.exit()`;
+  aborting a load aborts the download (`signal` of `loadModelFromUrl`) and calls `wllama.exit()`.
 
 ## Verify
 

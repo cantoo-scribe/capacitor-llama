@@ -100,5 +100,5 @@ native gaps are documented in the JSDoc of `completion` in `src/definitions.ts`.
   `@wllama/wllama/esm/wasm/wllama.wasm` and `@wllama/wllama-compat/wasm/wllama.wasm` and pass
   `wasmPaths: { wasm, compatWasm }`.
 - Release: `GITHUB_TOKEN=$(gh auth token) npm run release -- minor` (breaking minor, `0.2.0`) for the web
-  migration (npm, not yarn: see AGENTS.md).
+  migration (npm, not yarn: see [release.md](release.md)).
 - Not started: a `scoreTokens` API.

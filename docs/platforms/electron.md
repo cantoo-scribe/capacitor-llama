@@ -4,6 +4,10 @@
 
 - `electron/src/index.ts`: `ElectronLlama` on node-llama-cpp, built to `electron/dist/plugin.js`.
 - `electron/setupCapacitorPlugins.js` (main process) and `electron/preload.js` (renderer): the shipped IPC bridge.
+- `electron/electron-plugins.js`: the plugin registry (`CapacitorLlama` → `dist/plugin.js`) both bridge files
+  `require`.
+- `src/CapacitorLlama.ts`: resolves the Electron implementation from `CapacitorCustomPlatform.plugins.ElectronLlama`
+  (shared with web).
 
 ## Rules
 
@@ -14,16 +18,11 @@
   `Function('return import("node-llama-cpp")')()` (the bundle is CJS, the library ESM-only); use `import type`
   otherwise.
 - **One `Llama` per process** (`getSharedLlama`): dispose models and contexts, never the `Llama`.
-- **Context lifecycle** (contract in the root `AGENTS.md`; `src/web.ts` uses the same mechanism):
-  - `initContext` checks `contexts[id]` and `pendingInits` before its first `await`; a failed load frees
-    everything.
-  - `releaseContext` aborts the pending completion (it resolves with its partial result, C10), unregisters, then
-    frees (`performRelease`: context, then model); concurrent releases share `pendingReleases`;
-    `releaseAllContexts` also awaits `releasesInFlight`.
-  - On an initializing id, `releaseContext` frees the id and aborts the load before its first `await`; the load
-    checks the signal after its last `await`, before registering.
-  - One completion per context; register its abort controller (`completionAbortControllers`) synchronously in
-    `completion`.
+- **Context lifecycle** (contract in the root `AGENTS.md`): state lives in `contexts[id]`, `pendingInits`,
+  `pendingReleases`, `releasesInFlight`, `completionAbortControllers` and `pendingCompletions`. `performRelease`
+  disposes the context, waits up to `RELEASE_COMPLETION_TIMEOUT_MS` (5 s) for the aborted completion to settle (its
+  partial result needs the model), then disposes the model. Aborting a load goes through node-llama-cpp's
+  `loadSignal` / `createSignal`.
 - **Bridge context ownership.** `setupCapacitorPlugins.js` records the context ids each `webContents` creates and
   releases them on reload/navigation, renderer crash and close. It relies on `releaseContext` unregistering a
   loaded context, or freeing an initializing id, before its first `await`: keep that ordering.

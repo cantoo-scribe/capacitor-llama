@@ -1,6 +1,7 @@
 # Native (Android, iOS)
 
-Each section is split into **Shared** (both platforms), **Android** and **iOS**.
+Sections that differ per platform are split into **Shared** (both platforms), **Android** and **iOS**, keeping only
+the parts with content; the other sections apply to both.
 
 ## Files
 
@@ -28,21 +29,21 @@ Each section is split into **Shared** (both platforms), **Android** and **iOS**.
 - **iOS**
   - Swift and `CAPLlama.mm`/`LlamaContext.mm` are compiled by the app's pod, so they ship with the npm package (no
     artifact release).
-  - Keep a change in `ios/Sources` minimal: it cannot be built here (see Verify).
+  - Keep a change in `ios/Sources` minimal: without `yarn buildLib:ios` it cannot be built here (see Verify).
 
 ## Verify
 
 - **Shared**: `yarn buildLib:android` (NDK), `yarn buildLib:ios` (Xcode) rebuild the native libraries from `cpp/`.
 - **Android**: `yarn verify:android` (Gradle build + test).
-- **iOS**: `yarn verify:ios` (xcodebuild). iOS sources cannot be built here: the repo's `capllama.xcframework`
-  has no binary slices (they come from the `v0.0.4` release) and the example app has no Pods. For a change in
-  `ios/Sources`:
+- **iOS**: `yarn verify:ios` (xcodebuild) needs binary slices in the repo's `capllama.xcframework`, which has none
+  unless you run `yarn buildLib:ios` first (apps get them from the `v0.0.4` release); the example app has no Pods
+  either. Without them, for a change in `ios/Sources`:
   1. Run swiftlint (`yarn lint`, with the binary installed).
   2. Typecheck the Swift against the prebuilt Capacitor/Cordova xcframeworks of `capacitor-swift-pm` (`-F` to their
      simulator slices; stubs mirroring Capacitor and `CAPLlama.h` if those are unavailable):
 
      ```sh
-     xcrun -sdk iphonesimulator swiftc -typecheck -target arm64-apple-ios15.0-simulator \
+     xcrun -sdk iphonesimulator swiftc -typecheck -target arm64-apple-ios14.0-simulator \
        -import-objc-header ios/Sources/CapacitorLlamaPlugin/CapacitorLlamaPlugin-Bridging-Header.h \
        -F <simulator slices> <Swift files>
      ```
@@ -52,8 +53,8 @@ Each section is split into **Shared** (both platforms), **Android** and **iOS**.
 
 ## Gotchas
 
-- **Shared**: the context lifecycle of the root `AGENTS.md` is a web/Electron guarantee; native only rejects
-  registered ids with `Context already exists` (gaps in follow-ups, Native).
+- The context lifecycle of the root `AGENTS.md` is a web/Electron guarantee; native only rejects registered ids with
+  `Context already exists` (gaps in follow-ups, Native).
 
 ## Example app
 
