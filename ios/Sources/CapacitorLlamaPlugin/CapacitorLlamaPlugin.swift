@@ -52,7 +52,7 @@ public class CapacitorLlamaPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject(error.reason ?? "Unknown error")
         }
     }
-    
+
     @objc func stopCompletion(_ call: CAPPluginCall) {
         do {
             guard let contextId = call.getDouble("id") else {
@@ -100,28 +100,31 @@ public class CapacitorLlamaPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         do {
-            var params = call.getObject("params");
+            var params = call.getObject("params")
             // Safely get the "messages" array
-            let messages = params?["messages"] as? [[String: Any]]
-            if (messages != nil && params != nil) {
+            if let messages = params?["messages"] as? [[String: Any]] {
                 // Convert the messages array into JSON data
-                let jsonData = try JSONSerialization.data(withJSONObject: messages!, options: [])
+                let jsonData = try JSONSerialization.data(withJSONObject: messages, options: [])
                 // Convert JSON data to a String (if you need a JSON string)
                 let jsonString = String(data: jsonData, encoding: .utf8)
 
                 print("Messages JSON String: \(jsonString ?? "nil")")
-                    
+
                 // Now you have `jsonData` or `jsonString` to work with
-                
+
                 let chatTemplate = params?["chatTemplate"] as? String
                 let formatResult = CAPLlama.getFormattedChat(contextId, withMessages: jsonString, withTemplate: chatTemplate, withParams: params)
-                params!["prompt"] = formatResult?["prompt"] as! String as String
+                guard let prompt = formatResult?["prompt"] as? String else {
+                    call.reject("Invalid result format from CapacitorLlamaPlugin.getFormattedChat")
+                    return
+                }
+                params?["prompt"] = prompt
             }
 
           CAPLlama.completion(contextId, withCompletionParams: params, onToken: { (tokenData: NSMutableDictionary?) in
                 guard let tokenData = tokenData else { return }
                 self.notifyListeners("onToken", data: ["contextId": contextId, "tokenResult": tokenData])
-            }, call: call)     
+            }, call: call)
         } catch let error as NSException {
             call.reject(error.reason ?? "Unknown error")
         } catch {
