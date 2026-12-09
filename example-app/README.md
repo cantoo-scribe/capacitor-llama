@@ -49,6 +49,15 @@ The JSON has `platform`, `runtimeVersions`, `userAgent`, `crossOriginIsolated`, 
   rejection is the context-size error (`exceeds the available context size`). `C10` and `C10-probs` stop after the
   first `onToken` with `n_probs: 0` and `n_probs: 3` (the consumer's case; one `completion_probabilities` entry per
   step is expected).
+- `L1` (run last, it loads the model a second time) checks the context lifecycle with the plugin and a reserved
+  id (9000): `initContext`, `releaseContext` 300 ms later on web (right after it on Electron, where a local
+  GGUF loads in ~200 ms), then `initContext` with the same id at once. It passes
+  when the second `initContext` resolves (no "Context already exists"), the first rejects with
+  `Context released while loading: 9000`, the release resolves and nothing is left after releasing the second
+  context. If the first load finished before the release, the cancel path did not run and L1 reports
+  `pass: null` (`note: 'not exercised: ...'`). `detail` has `releaseMs` and `loadMs` (second load). On android/iOS it
+  is not run (`pass: null`): native registers a context only once loaded, so a release during `initContext` is not
+  supported there.
 - `top5[]` has the top-5 tokens (`tok_str` and `prob`) of a `n_probs: 2000` call per prompt, to compare platforms
   (informative).
 - `latency.summary` and `latency.prompts[]` have p50/p95 (ms) per call and per sequence; target:
@@ -79,6 +88,9 @@ cat electron/node_modules/electron/dist/version   # must be 31.4.0
 yarn open:electron
 ```
 
-Rebuild with `yarn build` at the repository root after changing the plugin; the symlink picks it up. Repeat the
+Rebuild with `yarn build` at the repository root after changing the plugin; the symlink picks it up. The
+renderer loads a copy of the page in `electron/app`, written by `cap sync`: after changing the page
+(`src/js/conformance.js`), run `yarn build && rm -rf electron/app && cp -R dist electron/app` here, or the full
+sequence above. Repeat the
 `git checkout` and symlink steps after every `yarn sync:electron`. On Electron the model field takes the absolute
 path of a local GGUF file (URLs and `Blob`s are not supported).

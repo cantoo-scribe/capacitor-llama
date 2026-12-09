@@ -6,6 +6,10 @@ native gaps are documented in the JSDoc of `completion` in `src/definitions.ts`.
 
 ## Native (Android/iOS; needs rebuilt native artifacts)
 
+- A release during `initContext` is unsupported (a context is registered only once loaded): Android resolves
+  without doing anything and the load registers its context later (leak); iOS throws "Context not found". Both
+  have an `interruptLoad`: a loading placeholder in the registry would allow the web/Electron contract (cancel,
+  id free at once, `Context released while loading`).
 - **C5**: an empty prompt on a model without BOS (GPT-2) decodes zero tokens and samples undefined logits. Start
   from end-of-turn, else BOS, like web and Electron.
 - **C6**: an over-long prompt is truncated with context shift or flagged `context_full` (`cpp/rn-completion.cpp`
@@ -30,7 +34,11 @@ native gaps are documented in the JSDoc of `completion` in `src/definitions.ts`.
 - Without probabilities, a held-back regular token whose text equals an EOG piece (e.g. `'frey'` in the French
   GGUF) is dropped if the completion is aborted right after it.
 - wllama logs a harmless "Failed to cancel request" when a context is released during a completion.
-- A release during `initContext` waits for the whole model download; no cancel or timeout.
+- A release during `initContext` that lands between the end of the download and wllama creating its worker
+  cannot stop the load: `exit()` does nothing yet, the load finishes, then the check before registering exits the
+  instance (no leak, the release is just slower). An aborted download leaves no valid cache entry (wllama 4.0.0
+  writes the final metadata only after a complete download; the partial file is resumed or re-fetched), checked by
+  reading the code, not at runtime.
 - Multi-threading needs COOP/COEP in the consuming app (`crossOriginIsolated`); all measurements so far are
   single-threaded.
 
@@ -47,6 +55,15 @@ native gaps are documented in the JSDoc of `completion` in `src/definitions.ts`.
 - `getVocab` detokenizes every token on each call (not cached, unlike web).
 - Bridge race: `event-remove-all-listeners` during a pending `addListener` leaves that handler untracked (guarded,
   never throws; the preload never sends that channel).
+- Two windows alive at the same time collide on context ids (each `LlamaContext` counter starts at 0): the
+  second window's `initContext` rejects with "Context already exists" and its `releaseContext` can release the
+  other window's context. Pre-existing (main silently replaced the context and leaked its model); fixing it needs
+  per-sender id translation in the bridge ([ADR 0005](adr/0005-electron-ipc-surface-and-bridge.md)).
+- A release during `initContext` cannot interrupt the dynamic `import("node-llama-cpp")` nor the first
+  `getLlama()` (the signal is checked after them), and node-llama-cpp aborts a context creation only before or
+  after its native init: the release waits for those parts.
+- The bridge releases a window's contexts on any main-frame `did-start-navigation`, including one that never
+  commits (download, 204).
 - RSS still grows ~10 MB per init/release cycle with VRAM freed; it also happens with plain node-llama-cpp
   (library-side), worth re-checking on upgrades.
 
@@ -66,6 +83,8 @@ native gaps are documented in the JSDoc of `completion` in `src/definitions.ts`.
 
 ## Consumer (cantoo-monorepo) and release
 
+- `loadPredictionModel` in `llamaWordPrediction.ts` has no in-flight dedupe: each keystroke during the first load
+  starts another `LlamaContext.from` with a new id, and all but the last leak. Fix: memoize the loading promise.
 - Monorepo: truncate the prompt to fit `n_ctx` (C6 rejection is not reliable on Electron or mobile); copy
   `@wllama/wllama/esm/wasm/wllama.wasm` and `@wllama/wllama-compat/wasm/wllama.wasm` and pass
   `wasmPaths: { wasm, compatWasm }`.

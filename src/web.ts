@@ -62,15 +62,18 @@ type ServerRawChunk = Omit<RawCompletionChunk, 'choices'> & {
   }[];
 };
 
+/** An initContext in progress: its load, and the controller that cancels it (releaseContext, releaseAllContexts). */
+type PendingInit = { promise: Promise<NativeLlamaContext>; controller: AbortController };
+
 export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin {
   wllamas: Record<number, Wllama> = {};
   vocabs: Record<number, Promise<VocabInfo>> = {};
   completionAbortControllers: Record<number, AbortController> = {};
   /**
-   * The initContext in progress of each id, so that a concurrent initContext with the same id is rejected and
-   * releaseContext/releaseAllContexts can wait for it.
+   * The initContext in progress of each id: a concurrent initContext with the same id is rejected, and
+   * releaseContext/releaseAllContexts cancel it through `controller`.
    */
-  pendingInits = new Map<number, Promise<NativeLlamaContext>>();
+  pendingInits = new Map<number, PendingInit>();
   /** The releaseContext in progress of each id, shared by concurrent calls. */
   pendingReleases = new Map<number, Promise<void>>();
   /**
@@ -88,21 +91,34 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
     // A release of a previous context with this id may still be exiting its instance: a later releaseContext
     // targets this new context, not that release (releaseAllContexts still waits for it, see releasesInFlight).
     this.pendingReleases.delete(id);
-    const init = this.loadContext(options);
-    this.pendingInits.set(id, init);
+    const controller = new AbortController();
+    const pending: PendingInit = { promise: this.loadContext(options, controller.signal), controller };
+    this.pendingInits.set(id, pending);
     try {
-      return await init;
+      return await pending.promise;
+    } catch (error) {
+      // Fresh error rather than the signal's reason (undefined before Safari 15.4): the abort surfaces as a download
+      // abort, a terminated worker or the check before registering.
+      if (controller.signal.aborted) throw new Error(`Context released while loading: ${id}`);
+      throw error;
     } finally {
-      this.pendingInits.delete(id);
+      // A release may have freed the id already, and a new initContext taken it.
+      if (this.pendingInits.get(id) === pending) this.pendingInits.delete(id);
     }
   }
 
   /**
    * Loads the model in a new wllama instance and registers it. If anything fails, the instance is exited and
-   * nothing is registered.
+   * nothing is registered. `signal` (releaseContext) aborts the download and exits the instance, which terminates
+   * its worker and rejects the load; it is checked again before registering.
    */
-  private async loadContext(options: ContextParams & { id: number }): Promise<NativeLlamaContext> {
+  private async loadContext(options: ContextParams & { id: number }, signal: AbortSignal): Promise<NativeLlamaContext> {
+    if (signal.aborted) throw new Error('aborted');
     const wllama = new Wllama(options.wasmPaths ? { default: options.wasmPaths.wasm } : WasmFromCDN);
+    // Covers the Blob load too (no signal there). An exit before wllama creates its worker does nothing: the load
+    // then finishes and the check before registering exits the instance.
+    const onAbort = () => void wllama.exit().catch(noop);
+    signal.addEventListener('abort', onAbort, { once: true });
     // Without `compatWasm`, wllama keeps its default compat build (jsdelivr CDN of the same version).
     if (options.wasmPaths?.compatWasm) wllama.setCompat({ wasm: options.wasmPaths.compatWasm });
     const loadParams: LoadModelParams = {
@@ -123,7 +139,7 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
       if (model instanceof Blob) {
         await wllama.loadModel([model], loadParams);
       } else {
-        await wllama.loadModelFromUrl(model, { ...loadParams, useCache: options.readFromCache });
+        await wllama.loadModelFromUrl(model, { ...loadParams, useCache: options.readFromCache, signal });
       }
       const info = wllama.getLoadedContextInfo();
       const metadata = wllama.getModelMetadata().meta;
@@ -174,11 +190,15 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
           nVocab: info.n_vocab,
         },
       };
+      // Released while loading: the id may already belong to a new initContext. The catch exits the instance.
+      if (signal.aborted) throw new Error('aborted');
       this.wllamas[options.id] = wllama;
       return context;
     } catch (error) {
       await wllama.exit().catch(noop);
       throw error;
+    } finally {
+      signal.removeEventListener('abort', onAbort);
     }
   }
 
@@ -408,7 +428,8 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
 
   /**
    * Concurrent calls on the same id share one release, so that each resolves only once the instance has exited. On
-   * an id whose initContext is in progress, waits for it and releases the context if it was created.
+   * an id whose initContext is in progress, frees the id at once and cancels the load (that initContext rejects);
+   * resolves once the instance of the load has exited.
    */
   releaseContext(options: { id: number }): Promise<void> {
     const { id } = options;
@@ -426,14 +447,23 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
   }
 
   private async performRelease(id: number): Promise<void> {
-    const init = this.pendingInits.get(id);
-    // If the initContext fails, nothing is left to release.
-    if (init) await init.then(noop, noop);
+    // Everything up to the first await runs synchronously in releaseContext: the id is free when it returns.
     const wllama = this.wllamas[id];
     if (!wllama) {
-      if (!init) console.error('context not found:', id);
+      const pending = this.pendingInits.get(id);
+      if (!pending) {
+        console.error('context not found:', id);
+        return;
+      }
+      // Still loading: free the id for a new initContext, cancel the load (its initContext rejects) and wait until
+      // its instance has exited.
+      this.pendingInits.delete(id);
+      pending.controller.abort();
+      await pending.promise.then(noop, noop);
       return;
     }
+    // Registered, but its initContext has not returned yet: it resolves, the id is free now.
+    this.pendingInits.delete(id);
     // A pending completion resolves with its partial output (see rawCompletion).
     this.completionAbortControllers[id]?.abort();
     delete this.wllamas[id];
@@ -443,8 +473,8 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
   }
 
   /**
-   * Releases every context, including those whose initContext is in progress (once it settles), and waits for the
-   * releases already in progress.
+   * Releases every context, cancels the initContext calls in progress, and waits for the releases already in
+   * progress.
    */
   async releaseAllContexts(): Promise<void> {
     const inFlight = [...this.releasesInFlight];

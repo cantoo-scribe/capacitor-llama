@@ -36,6 +36,10 @@ export class LlamaContext {
     this.model = model;
   }
 
+  /**
+   * Loads a model in a new context. On web and Electron, rejects with `Context released while loading: N` if
+   * `releaseAllContexts` runs during the load (the load is cancelled).
+   */
   static async from(params: ContextParams): Promise<LlamaContext> {
     // Reserve the id synchronously: concurrent `from()` calls must not share one (a reused live id
     // rejects with "Context already exists" on every platform).

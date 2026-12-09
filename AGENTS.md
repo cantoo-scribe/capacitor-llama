@@ -76,6 +76,12 @@ library ESM-only); use `import type` otherwise.
 - Unknown ids reject with `` `Context not found: ${id}` ``; `stopCompletion` on an unknown id is a no-op.
 - `releaseContext` aborts the pending completion (it resolves with its partial result, C10), unregisters, then
   frees; concurrent releases share `pendingReleases`; `releaseAllContexts` also awaits `releasesInFlight`.
+- `releaseContext` on an initializing id frees the id and aborts the load before its first `await`; that
+  `initContext` rejects with `` `Context released while loading: ${id}` `` and registers nothing (check the signal
+  after the last `await`, before registering).
+- Electron: `setupCapacitorPlugins.js` records the context ids each `webContents` creates and releases them on
+  reload/navigation, renderer crash and close (renderers restart ids at 0); it relies on `releaseContext`
+  unregistering a loaded context, or freeing an initializing id, before its first `await`.
 - Electron uses one shared `Llama` per process (`getSharedLlama`); dispose models and contexts, never the `Llama`.
 - One completion per context; register the abort controller synchronously in `completion`.
 

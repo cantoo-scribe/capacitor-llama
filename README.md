@@ -93,6 +93,9 @@ rejects with "Context already exists" on every platform, without loading anythin
 while a previous `initContext` with that id is still loading). After `releaseContext`, the id can be reused.
 If loading fails, nothing stays loaded and the id is free.
 
+On web and Electron, if the id is released (`releaseContext`, `releaseAllContexts`) while loading, the load is
+cancelled, nothing stays loaded, and `initContext` rejects with `Context released while loading: N` (N: the id).
+
 | Param         | Type                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **`options`** | <code><a href="#omit">Omit</a>&lt;<a href="#nativecontextparams">NativeContextParams</a>, 'cache_type_k' \| 'cache_type_v' \| 'pooling_type'&gt; & { cache_type_k?: 'f16' \| 'f32' \| 'q8_0' \| 'q4_0' \| 'q4_1' \| 'iq4_nl' \| 'q5_0' \| 'q5_1'; cache_type_v?: 'f16' \| 'f32' \| 'q8_0' \| 'q4_0' \| 'q4_1' \| 'iq4_nl' \| 'q5_0' \| 'q5_1'; pooling_type?: 'none' \| 'mean' \| 'cls' \| 'last' \| 'rank'; } & { id: number; }</code> |
@@ -196,9 +199,10 @@ releaseContext(options: { id: number; }) => Promise<void>
 Release the context `id` and free its model.
 
 On web and Electron: a pending completion resolves with what was generated so far (C10); concurrent calls on
-the same id resolve together, once the model is freed; on an id whose `initContext` is still loading, waits for
-it and releases the context if it was created. An in-flight load is not cancelled: the release waits for the
-whole load (on web, including the model download).
+the same id resolve together, once the model is freed. On an id whose `initContext` is still loading, it cancels
+the load: the id is free at once (a new `initContext` with it passes), that `initContext` rejects, and the
+release resolves once what the load had allocated is freed. Android/iOS register a context only once loaded: a
+release during `initContext` is not supported there.
 
 | Param         | Type                         |
 | ------------- | ---------------------------- |
@@ -214,9 +218,8 @@ releaseAllContexts() => Promise<void>
 ```
 
 Release every context. On web and Electron, it also waits for the releases already in progress, and contexts
-whose `initContext` is still loading are released once it settles, so that nothing released or loaded before the
-call stays loaded afterwards. An in-flight load is not cancelled: this waits for the whole load (on web,
-including the model download).
+whose `initContext` is still loading are cancelled (their `initContext` rejects), so that nothing released or
+loaded before the call stays loaded afterwards.
 
 --------------------
 

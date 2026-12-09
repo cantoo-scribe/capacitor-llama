@@ -1,5 +1,5 @@
 // @ts-check
-import { LlamaContext } from '@cantoo/capacitor-llama';
+import { Llama, LlamaContext } from '@cantoo/capacitor-llama';
 import pluginPackage from '@cantoo/capacitor-llama/package.json';
 import { Capacitor } from '@capacitor/core';
 import wllamaPackage from '@wllama/wllama/package.json';
@@ -8,7 +8,7 @@ import wllamaPackage from '@wllama/wllama/package.json';
  * Contract conformance page of the raw-prompt `completion` (checks C1-C10, see the JSDoc of
  * `completion` in src/definitions.ts) plus the latency of the word prediction workload of Cantoo Scribe
  * (llamaWordPrediction.ts). Runs on web (wllama), electron (node-llama-cpp) and, informatively,
- * android/iOS.
+ * android/iOS. L1 checks the context lifecycle (release during initContext, web and electron only).
  */
 
 const platform = Capacitor.getPlatform();
@@ -32,6 +32,14 @@ const C6_REJECTION = /exceeds the available context size/i;
 /** C2 on web: upper bound of masked non-UTF-8 tokens (192 for GPT-2), with some margin. */
 const WEB_MAX_MASKED_TOKENS = 256;
 const N_PROBS_START = 2000;
+/** L1: a reserved context id, far from the ids of LlamaContext's counter. */
+const L1_ID = 9000;
+/**
+ * L1: how long the load runs before it is released. Electron loads a local GGUF in ~200 ms: release right after the
+ * initContext is sent (IPC keeps the order), so the release lands during the load. Web loads a Blob in ~400-500 ms:
+ * 300 ms lets wllama start its worker, so the release exercises `exit()`.
+ */
+const L1_RELEASE_AFTER_MS = isElectron ? 0 : 300;
 
 // Same constants as llamaWordPrediction.ts
 const MAX_START_TOKENS = 3;
@@ -248,6 +256,7 @@ const forceEogBias = (eogId, nVocab) => {
  *   samplePrompt: string,
  *   nVocab: number,
  *   eogId: number | null,
+ *   loadParams: import('@cantoo/capacitor-llama').ContextParams,
  * }} CheckEnv
  */
 
@@ -569,6 +578,83 @@ const checkStop = async ({ context, samplePrompt }, nProbs) => {
   return verdict(assertions, { onTokenEvents: events.length, entries: steps.length, endedByEog, text: result.text });
 };
 
+/**
+ * L1: a release during initContext cancels the load and frees the id at once (see `releaseContext` in
+ * src/definitions.ts). Calls the plugin directly with a reserved id: initContext, release after
+ * L1_RELEASE_AFTER_MS, then initContext with the same id right away. Not supported on android/iOS.
+ * @param {CheckEnv} env
+ */
+const checkL1 = async ({ loadParams }) => {
+  if (!isWeb && !isElectron) {
+    return { pass: null, detail: `not run: a release during initContext is not supported on ${platform}` };
+  }
+  // Electron wraps the message ("Error invoking remote method ...: Error: <message>"): match, do not compare.
+  const releasedMessage = new RegExp(`Context released while loading: ${L1_ID}\\b`);
+  const start = performance.now();
+  const first = Llama.initContext({ ...loadParams, id: L1_ID }).then(
+    () => ({ ok: true, ms: performance.now() - start, error: null }),
+    (err) => ({ ok: false, ms: performance.now() - start, error: errorMessage(err) }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, L1_RELEASE_AFTER_MS));
+  const releaseStart = performance.now();
+  const release = Llama.releaseContext({ id: L1_ID }).then(
+    () => ({ ok: true, ms: performance.now() - releaseStart, error: null }),
+    (err) => ({ ok: false, ms: performance.now() - releaseStart, error: errorMessage(err) }),
+  );
+  const secondStart = performance.now();
+  const second = Llama.initContext({ ...loadParams, id: L1_ID }).then(
+    () => ({ ok: true, ms: performance.now() - secondStart, error: null }),
+    (err) => ({ ok: false, ms: performance.now() - secondStart, error: errorMessage(err) }),
+  );
+  const [firstResult, releaseResult, secondResult] = await withTimeout(
+    Promise.all([first, release, second]),
+    CALL_TIMEOUT_MS,
+    'L1',
+  );
+  if (secondResult.ok) {
+    await withTimeout(Llama.releaseContext({ id: L1_ID }), RELEASE_TIMEOUT_MS, 'L1 release');
+  }
+  const afterRelease = await Llama.tokenize({ id: L1_ID, text: 'a' }).then(
+    () => 'the context is still registered',
+    (err) => errorMessage(err),
+  );
+  // A tiny cached model can finish loading before the release: then the release frees a loaded context.
+  const loadFinishedFirst = firstResult.ok;
+  const timings = {
+    releaseMs: round(releaseResult.ms),
+    loadMs: round(secondResult.ms),
+    firstInitMs: round(firstResult.ms),
+    firstInit: firstResult.ok ? 'resolved' : firstResult.error,
+    ...(loadFinishedFirst ? { note: 'load finished before release' } : {}),
+  };
+  console.log('[conformance] L1', { ...timings, secondInit: secondResult.ok ? 'resolved' : secondResult.error });
+  const result = verdict(
+    [
+      {
+        name: 'the second initContext with the same id resolves (no "Context already exists")',
+        ok: secondResult.ok,
+        info: secondResult.error,
+      },
+      {
+        name: 'the first initContext rejects with "Context released while loading" (or finished before the release)',
+        ok: loadFinishedFirst || releasedMessage.test(firstResult.error ?? ''),
+        info: firstResult.error,
+      },
+      { name: 'releaseContext resolves', ok: releaseResult.ok, info: releaseResult.error },
+      {
+        name: 'nothing is left after releasing the second context',
+        ok: /Context not found/.test(afterRelease),
+        info: afterRelease,
+      },
+    ],
+    timings,
+  );
+  // The cancel path did not run: report it as not run rather than as a pass (unless something else failed).
+  return loadFinishedFirst && result.pass
+    ? { pass: null, detail: { ...result.detail, note: 'not exercised: the load finished before the release' } }
+    : result;
+};
+
 /** @type {{ id: string, informative?: boolean, run: (env: CheckEnv) => Promise<{ pass: boolean | null, detail: unknown }> }[]} */
 const CHECKS = [
   { id: 'C1', run: checkC1 },
@@ -589,6 +675,8 @@ const CHECKS = [
   { id: 'C9', informative: true, run: checkC9 },
   { id: 'C10', run: (env) => checkStop(env, 0) },
   { id: 'C10-probs', run: (env) => checkStop(env, 3) },
+  // Last: it loads the model a second time.
+  { id: 'L1', run: checkL1 },
 ];
 
 /**
@@ -833,20 +921,28 @@ const runConformance = async (modelSource, { lang, nThreads, nGpuLayers, runs },
   }
 
   log('Loading model ...');
-  const loadStart = performance.now();
-  const context = await LlamaContext.from({
+  const loadParams = {
     model,
     n_ctx: N_CTX,
     n_threads: nThreads,
     // undefined = platform default
     ...(nGpuLayers === undefined ? {} : { n_gpu_layers: nGpuLayers }),
-  });
+  };
+  const loadStart = performance.now();
+  const context = await LlamaContext.from(loadParams);
   const loadMs = performance.now() - loadStart;
 
   try {
     const prompts = PROMPTS[lang];
     const nVocab = context.model.nVocab;
-    const env = { context, lang, samplePrompt: prompts[1], nVocab, eogId: await findEogId(context).catch(() => null) };
+    const env = {
+      context,
+      lang,
+      samplePrompt: prompts[1],
+      nVocab,
+      eogId: await findEogId(context).catch(() => null),
+      loadParams,
+    };
 
     /** @type {CheckResult[]} */
     const checks = [];

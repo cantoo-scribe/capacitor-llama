@@ -79,6 +79,9 @@ function getSharedLlama(nlc: { getLlama: () => Promise<Llama> }): Promise<Llama>
   return sharedLlama;
 }
 
+/** An initContext in progress: its load, and the controller that cancels it (releaseContext, releaseAllContexts). */
+type PendingInit = { promise: Promise<NativeLlamaContext>; controller: AbortController };
+
 /**
  * `@capacitor-community/electron` registers an IPC handler for every method of this class's prototype, callable from
  * the renderer: the prototype holds only the plugin API (`CapacitorLlamaPlugin`); the helpers are module functions.
@@ -90,10 +93,10 @@ export class ElectronLlama implements CapacitorLlamaPlugin {
   /** The pending completion of each context, so that releaseContext can wait for its partial result. */
   pendingCompletions: Record<number, Promise<NativeCompletionResult>> = {};
   /**
-   * The initContext in progress of each id, so that a concurrent initContext with the same id is rejected and
-   * releaseContext/releaseAllContexts can wait for it.
+   * The initContext in progress of each id: a concurrent initContext with the same id is rejected, and
+   * releaseContext/releaseAllContexts cancel it through `controller`.
    */
-  pendingInits = new Map<number, Promise<NativeLlamaContext>>();
+  pendingInits = new Map<number, PendingInit>();
   /** The releaseContext in progress of each id, shared by concurrent calls. */
   pendingReleases = new Map<number, Promise<void>>();
   /**
@@ -148,18 +151,25 @@ export class ElectronLlama implements CapacitorLlamaPlugin {
     // A release of a previous context with this id may still be freeing its model: a later releaseContext targets
     // this new context, not that release (releaseAllContexts still waits for it, see releasesInFlight).
     this.pendingReleases.delete(id);
-    const init = loadContext(this, options, options.model);
-    this.pendingInits.set(id, init);
+    const controller = new AbortController();
+    const pending: PendingInit = { promise: loadContext(this, options, options.model, controller.signal), controller };
+    this.pendingInits.set(id, pending);
     try {
-      return await init;
+      return await pending.promise;
+    } catch (error) {
+      // Fresh error rather than the signal's reason: the abort may surface as any error of node-llama-cpp.
+      if (controller.signal.aborted) throw new Error(`Context released while loading: ${id}`);
+      throw error;
     } finally {
-      this.pendingInits.delete(id);
+      // A release may have freed the id already, and a new initContext taken it.
+      if (this.pendingInits.get(id) === pending) this.pendingInits.delete(id);
     }
   }
 
   /**
    * Concurrent calls on the same id share one release, so that each resolves only once the model is freed. On an id
-   * whose initContext is in progress, waits for it and releases the context if it was created.
+   * whose initContext is in progress, frees the id at once and cancels the load (that initContext rejects); resolves
+   * once what the load had allocated is freed.
    */
   releaseContext(options: { id: number }): Promise<void> {
     const { id } = options;
@@ -177,8 +187,8 @@ export class ElectronLlama implements CapacitorLlamaPlugin {
   }
 
   /**
-   * Releases every context, including those whose initContext is in progress (once it settles), and waits for the
-   * releases already in progress.
+   * Releases every context, cancels the initContext calls in progress, and waits for the releases already in
+   * progress.
    */
   async releaseAllContexts(): Promise<void> {
     const inFlight = [...this.releasesInFlight];
@@ -440,26 +450,35 @@ async function rawCompletion(
 
 /**
  * Loads the model, creates its context and registers it. If anything fails after the model is loaded, the model
- * is disposed and nothing is registered.
+ * is disposed and nothing is registered. `signal` (releaseContext) aborts the load: the import and the first
+ * `getLlama()` cannot be interrupted, so it is checked after them, and before registering.
  */
 async function loadContext(
   plugin: ElectronLlama,
   options: ContextParams & { id: number },
   modelPath: string,
+  signal: AbortSignal,
 ): Promise<NativeLlamaContext> {
   const nlc = await loadNLC();
   const llama = await getSharedLlama(nlc);
+  if (signal.aborted) throw new Error('aborted');
+  // On abort, node-llama-cpp frees what it loaded and rejects.
   const model = await llama.loadModel({
     modelPath,
     gpuLayers: options.n_gpu_layers,
     useMlock: options.use_mlock,
+    loadSignal: signal,
   });
   try {
     const context = await model.createContext({
       batchSize: options.n_batch,
       contextSize: options.n_ctx,
       lora: options.lora,
+      createSignal: signal,
     });
+    // Released while loading (an abort that came too late for node-llama-cpp): the id may already belong to a new
+    // initContext. The catch disposes the model and its context.
+    if (signal.aborted) throw new Error('aborted');
     const result = contextInfo(model);
     plugin.contexts[options.id] = context;
     return result;
@@ -529,14 +548,23 @@ function vocabSize(model: import('node-llama-cpp').LlamaModel): number {
 }
 
 async function performRelease(plugin: ElectronLlama, id: number): Promise<void> {
-  const init = plugin.pendingInits.get(id);
-  // If the initContext fails, nothing is left to release.
-  if (init) await init.then(noop, noop);
+  // Everything up to the first await runs synchronously in releaseContext: the id is free when it returns.
   const context = plugin.contexts[id];
   if (!context) {
-    if (!init) console.error('context not found:', id);
+    const pending = plugin.pendingInits.get(id);
+    if (!pending) {
+      console.error('context not found:', id);
+      return;
+    }
+    // Still loading: free the id for a new initContext, cancel the load (its initContext rejects) and wait until it
+    // has freed what it allocated.
+    plugin.pendingInits.delete(id);
+    pending.controller.abort();
+    await pending.promise.then(noop, noop);
     return;
   }
+  // Registered, but its initContext has not returned yet: it resolves, the id is free now.
+  plugin.pendingInits.delete(id);
   // A pending completion resolves with its partial output (see rawCompletion), like stopCompletion.
   const pending = plugin.pendingCompletions[id];
   plugin.completionAbortControllers[id]?.abort();
