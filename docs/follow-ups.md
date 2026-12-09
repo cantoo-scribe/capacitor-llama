@@ -21,6 +21,17 @@ native gaps are documented in the JSDoc of `completion` in `src/definitions.ts`.
   web (llama-server) generates one token. Decide the contract and align.
 - Run the conformance page on Android/iOS (so far only web and Electron were gated); confirm that
   `stopCompletion()` targets the latest completion there.
+- iOS: `CAPLlama.mm` signals errors with `@throw NSException` ("Context not found" in `completion`,
+  `getFormattedChat`, `stopCompletion`, `tokenize`...; "Context is busy" in `completion`; the completion's
+  `@catch` on the background queue rethrows after rejecting). Swift's `catch let error as NSException` never
+  catches them (the compiler flags those `catch` blocks unreachable): the app crashes instead of rejecting, e.g.
+  a new `completion` while the previous one still runs, or `stopCompletion` on an unknown id (no-op elsewhere).
+  Fix: `@try/@catch` in `CAPLlama.mm` returning an error to the call, no rethrow. Compiled by the app's pod: no
+  artifact release needed.
+- iOS chat `completion` (`params.messages`): the force cast of the formatted prompt became a reject
+  (`Invalid result format from CapacitorLlamaPlugin.getFormattedChat`, e.g. a Jinja prompt that is not valid
+  UTF-8). Typechecked against the Capacitor 7 xcframework and run against stubs only, never on a device: validate
+  a chat `completion` with `messages` on iOS in Xcode.
 
 ## Web
 
@@ -88,5 +99,6 @@ native gaps are documented in the JSDoc of `completion` in `src/definitions.ts`.
 - Monorepo: truncate the prompt to fit `n_ctx` (C6 rejection is not reliable on Electron or mobile); copy
   `@wllama/wllama/esm/wasm/wllama.wasm` and `@wllama/wllama-compat/wasm/wllama.wasm` and pass
   `wasmPaths: { wasm, compatWasm }`.
-- Release: review the PR, then `yarn release` as a breaking minor (e.g. `0.2.0`) for the web migration.
+- Release: `GITHUB_TOKEN=$(gh auth token) npm run release -- minor` (breaking minor, `0.2.0`) for the web
+  migration (npm, not yarn: see AGENTS.md).
 - Not started: a `scoreTokens` API.

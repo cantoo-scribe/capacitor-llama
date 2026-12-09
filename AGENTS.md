@@ -39,8 +39,11 @@ Run from the repo root with yarn (scripts call `npm run` internally).
 - `yarn build`: clean, docgen (rewrites the README API section), `tsc`, rollup, then `build-electron`.
 - `yarn build-electron`: Electron plugin only.
 - `yarn eslint`, `yarn prettier --check`: what you run after every TS/JS/Java change.
-- `yarn lint`: eslint + prettier + swiftlint; needs the `swiftlint` binary (`brew install swiftlint`).
-- `yarn fmt`: autofix all three.
+- `yarn lint` / `npm run lint`: eslint + prettier + swiftlint. Install the `swiftlint` binary first
+  (`brew install swiftlint`): without it node-swiftlint exits 0 silently and the Swift lint never runs (how 0.1.8
+  shipped with a swiftlint error).
+- `yarn fmt`: autofix all three. Its `swiftlint --fix --format` re-indents whole Swift files: fix Swift lint by
+  hand to keep diffs reviewable.
 - Typecheck without building: `yarn tsc --noEmit` and `yarn tsc --noEmit -p electron/tsconfig.json`.
 - `yarn verify:web` (= build), `yarn verify:android` (Gradle build + test), `yarn verify:ios` (xcodebuild).
 - `yarn buildLib:android`, `yarn buildLib:ios`: rebuild the native libraries from `cpp/` (NDK / Xcode).
@@ -100,13 +103,26 @@ use prebuilt binaries: a change in `cpp/` or `android/src/main/jni*.cpp` takes e
 `yarn buildLib:*` and a new artifact release, whose tag (`v0.0.4`) is hard-coded in
 `install/download-native-artifacts.js`, `scripts/gh-release.sh` and `CantooCapacitorLlama.podspec`.
 
+**iOS sources cannot be built here.** The repo's `capllama.xcframework` has no binary slices (they come from the
+`v0.0.4` release) and the example app has no Pods. For a change in `ios/Sources`: keep it minimal, run swiftlint,
+and typecheck the Swift with `xcrun -sdk iphonesimulator swiftc -typecheck -target arm64-apple-ios15.0-simulator
+-import-objc-header ios/Sources/CapacitorLlamaPlugin/CapacitorLlamaPlugin-Bridging-Header.h` against the
+prebuilt Capacitor/Cordova xcframeworks of `capacitor-swift-pm` (`-F` to their simulator slices; stubs mirroring
+Capacitor and `CAPLlama.h` if those are unavailable); typecheck the unchanged file too, to prove the setup. Real
+validation is Xcode on the example app (`yarn sync:ios`, `pod install`, xcframework from the release). Swift and
+`CAPLlama.mm`/`LlamaContext.mm` are compiled by the app's pod, so they ship with the npm package (no artifact
+release).
+
 ## Style
 
 - TypeScript strict in `src/`; `electron/tsconfig.json` is non-strict with `noImplicitAny`. ES2017 target.
 - Prettier (`@ionic/prettier-config`, 120 columns) and `@ionic/eslint-config`; `import type` for type-only imports.
 - JSDoc on the public API and on non-obvious state fields (see `pendingInits` in `src/web.ts`).
 - Conventional commits with a scope when useful (`feat(web)!:`, `fix:`); `chore: release X` is written by
-  release-it (`yarn release`), which also runs lint and build.
+  release-it, which also runs lint and build.
+- Release with `GITHUB_TOKEN=$(gh auth token) npm run release -- minor|patch`: through npm, not yarn 1 (yarn sets
+  `npm_config_registry` to registry.yarnpkg.com and `npm whoami` fails), and with the increment explicit
+  (release-it does not read conventional commits).
 
 ## Example app
 
