@@ -7,7 +7,7 @@ GITHUB_TOKEN=$(gh auth token) npm run release -- minor|patch
 - Run it with npm, not yarn 1: yarn sets `npm_config_registry` to registry.yarnpkg.com and `npm whoami` fails.
 - Pass the increment explicitly: release-it does not read conventional commits.
 - release-it (`.release-it.json`) runs `npm run lint` first (`before:init`), which needs the `swiftlint` binary
-  (without it Swift is skipped silently, see the root `AGENTS.md`), then the build (`after:bump`), commits
+  (without it Swift is skipped silently, see `docs/platforms/native.md`), then the build (`after:bump`), commits
   `chore: release X`, tags `vX`, publishes to npm and creates the GitHub Release.
 
 ## npm 2FA by passkey or security key

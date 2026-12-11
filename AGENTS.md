@@ -1,98 +1,43 @@
 # AGENTS.md
 
-`@cantoo/capacitor-llama`: a Capacitor plugin exposing llama.cpp with one TypeScript API on four backends:
+`@cantoo/capacitor-llama`: a Capacitor plugin exposing llama.cpp through one TypeScript API on four backends:
 Android/iOS (native llama.cpp), web (wllama 4) and Electron (node-llama-cpp). Its main consumer is Cantoo Scribe's
 word prediction (raw-prompt `completion` with `n_probs`, `n_ctx: 64`, a cancel on almost every keystroke).
 
-## Platform guides
+## Before changing code
 
-Before changing a path below, read its guide (files, rules, verification, gotchas, example app); paths marked
-"this file" have their rules here:
+Read the guide of the path you touch:
 
-| Path                                                         | Guide                                     |
-| ------------------------------------------------------------ | ----------------------------------------- |
-| `src/web.ts`                                                 | [web.md](docs/platforms/web.md)           |
-| `electron/**`, `example-app/electron/**`                     | [electron.md](docs/platforms/electron.md) |
-| `src/CapacitorLlama.ts` (lazy web loader, Electron platform) | web.md and electron.md                    |
-| `android/**`, `ios/**`, `cpp/**`, `scripts/**`, `install/**` | [native.md](docs/platforms/native.md)     |
-| `example-app/{android,ios}/**`, `*.podspec`, `Package.swift` | native.md                                 |
-| `src/definitions.ts`, when the API or the contract changes   | all three                                 |
-| `src/LlamaContext.ts`, `src/utils.ts`, `src/index.ts`        | this file                                 |
-| `docs/**`, `package.json`, `.release-it.json`, build configs | this file                                 |
+- [web.md](docs/platforms/web.md): `src/web.ts`, `src/CapacitorLlama.ts`.
+- [electron.md](docs/platforms/electron.md): `electron/**`, `example-app/electron/**`, `src/CapacitorLlama.ts`.
+- [native.md](docs/platforms/native.md): `android/**`, `ios/**`, `cpp/**`, `scripts/**`, `install/**`,
+  `example-app/{android,ios}/**`, `*.podspec`, `Package.swift`.
+- All three: `src/definitions.ts`, when the API or the contract changes.
 
-The "why" lives in [`docs/adr/`](docs/adr/README.md). Read the matching ADR before changing that area:
+The why of each area is in [`docs/adr/`](docs/adr/README.md): read its ADR before changing it. Log any gap you leave
+in [`docs/follow-ups.md`](docs/follow-ups.md).
 
-- web backend, `wasmPaths`, model loading → ADR 0001
-- `completion` semantics on any platform → ADR 0002
-- web probabilities, sampling params ignored with `n_probs > 0` → ADR 0003
-- `initContext` / `releaseContext` / `stopCompletion`, ids, `LlamaContext` → ADR 0004
-- Electron plugin class, `setupCapacitorPlugins.js`, `preload.js`, example-app Electron version → ADR 0005
+## Writing code
 
-Known gaps: [`docs/follow-ups.md`](docs/follow-ups.md); add an entry for any gap you leave.
+- Write boring code: the plainest construct that keeps the behaviour, in the existing structure. Web and Electron
+  mirror each other (`slots`, `performRelease`, `pendingReleases`): a lifecycle change goes to both.
+- Comments give the why in a line or two. The contract lives in the JSDoc of `src/definitions.ts` and in the ADRs:
+  point to it instead of restating it.
+- A method added or changed touches every backend: `src/definitions.ts`, `src/web.ts`, `electron/src/index.ts`,
+  `src/LlamaContext.ts` if wrapped, `CapacitorLlamaPlugin.java` (`@PluginMethod`) and `CapacitorLlamaPlugin.swift`
+  (`pluginMethods`).
+- A change to `completion` behaviour updates its JSDoc (rules C1–C10, the single source of truth), the matching check
+  in `example-app/src/js/conformance.js` and, for an expected exception, `example-app/README.md`.
+- Caller params are read-only: copy before adjusting.
 
-## Layout
+## Verify
 
-- `src/definitions.ts`: the public API (`CapacitorLlamaPlugin`) and its types. Its JSDoc is the contract.
-- `src/CapacitorLlama.ts`: `registerPlugin`; memoized lazy web loader, Electron via `CapacitorCustomPlatform`.
-- `src/LlamaContext.ts`: the high-level wrapper consumers use (reserves ids, wires `onToken`, orders stop/release).
-- Platform code: see the table above; `cpp/` is the llama.cpp mirror shared by Android and iOS.
-- `example-app/`: Vite + Capacitor app linked to the plugin (`link:../`), with the conformance page
-  (`src/js/conformance.js`); run it per [`example-app/README.md`](example-app/README.md) and the guides. Root
-  eslint and prettier ignore it. Electron and native take an absolute GGUF path, prefilled from the git-ignored
-  `example-app/.env.local` (`VITE_LOCAL_MODELS_DIR=/absolute/path/to/models`; file names: `LOCAL_MODEL_FILES`).
+- `yarn eslint`, `yarn prettier --check`, `yarn tsc --noEmit` and `yarn tsc --noEmit -p electron/tsconfig.json`.
+- `yarn build` also regenerates the README API section from the JSDoc (docgen): edit the JSDoc, not the README.
+- No unit tests: runtime behaviour is checked on the conformance page of `example-app/` (see its README and the
+  guide), green on the platform you changed (`summary.failedUnexpected` empty).
 
-## Commands
+## Commits and release
 
-Run from the repo root with yarn (scripts call `npm run` internally). Per-platform commands are in the guides.
-
-- `yarn build`: clean, docgen (rewrites the README API section), `tsc`, rollup, then `build-electron`.
-- `yarn eslint`, `yarn prettier --check`: what you run after every TS/JS/Java change.
-- `yarn lint` / `npm run lint`: eslint + prettier + swiftlint. Install the `swiftlint` binary first
-  (`brew install swiftlint`): without it node-swiftlint exits 0 silently and skips Swift (0.1.8 shipped that way).
-- `yarn fmt`: autofix all three. Its `swiftlint --fix --format` re-indents whole Swift files: fix Swift lint by
-  hand to keep diffs reviewable.
-- Typecheck without building: `yarn tsc --noEmit` and `yarn tsc --noEmit -p electron/tsconfig.json`.
-
-No unit test framework: verification is lint + typecheck + build, plus the conformance page for runtime behaviour.
-
-## Rules when changing code
-
-**Completion contract.** Rules C1–C10, their per-platform accepted exceptions and the known native gaps are in
-the JSDoc of `completion` in `src/definitions.ts`: that JSDoc is the single source of truth. A behaviour change
-updates the JSDoc, the matching check in `example-app/src/js/conformance.js` and, if it changes an expected
-exception, `example-app/README.md`. A change to `src/web.ts` or `electron/src/index.ts` keeps the conformance page
-green on that platform (`summary.failedUnexpected` empty; web adds a latency bound, see its guide).
-
-**API surface.** A new or changed method touches every backend: `src/definitions.ts`, `src/web.ts`,
-`electron/src/index.ts`, `LlamaContext.ts` if wrapped, `CapacitorLlamaPlugin.java` (`@PluginMethod`) and
-`CapacitorLlamaPlugin.swift` (`pluginMethods`). Document it in JSDoc; the README between `<docgen-index>` /
-`<docgen-api>` markers is generated by `yarn docgen`, so edit the JSDoc and regenerate.
-
-**Context lifecycle (web and Electron)** ([ADR 0004](docs/adr/0004-context-lifecycle.md)). A lifecycle change
-applies to both `src/web.ts` and `electron/src/index.ts`; ADR 0004 has the why. Each guide names its own state fields.
-
-- `initContext` on an id that is registered or still initializing rejects with `Context already exists` before its
-  first `await`; a failed load frees everything and leaves the id free.
-- Unknown ids reject with `` `Context not found: ${id}` ``; `stopCompletion` on an unknown id is a no-op.
-- `releaseContext` frees the id before its first `await`. On a loaded context it aborts the pending completion,
-  which resolves with its partial result (C10), unregisters, then frees. On an initializing id it cancels the load:
-  that `initContext` rejects with `` `Context released while loading: ${id}` `` and registers nothing (the load
-  checks the signal after its last `await`, before registering).
-- Concurrent releases of one id share one promise; `releaseAllContexts` also awaits the releases already in flight.
-- One completion per context. `completion` registers its abort controller synchronously, so a stop or release right
-  after `completion()` is not lost.
-
-**Caller params are read-only.** Copy before adjusting (`slice`, spread); `messages.pop()` on caller input was a
-past bug.
-
-## Style
-
-- TypeScript strict in `src/`; `electron/tsconfig.json` is non-strict with `noImplicitAny`. ES2017 target.
-- Prettier (`@ionic/prettier-config`, 120 columns) and `@ionic/eslint-config`; `import type` for type-only imports.
-- JSDoc on the public API and on non-obvious state fields (see `pendingInits` in `src/web.ts`).
-- Conventional commits with a scope when useful (`feat(web)!:`, `fix:`).
-
-## Release
-
-`GITHUB_TOKEN=$(gh auth token) npm run release -- minor|patch`; details (npm vs yarn 1, explicit increment, passkey
-2FA, lint needs swiftlint) in [`docs/release.md`](docs/release.md).
+Conventional commits with a scope when useful (`feat(web)!:`, `fix(electron):`). Release:
+[`docs/release.md`](docs/release.md).

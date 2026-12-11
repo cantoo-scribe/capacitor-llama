@@ -38,7 +38,8 @@ the parts with content; the other sections apply to both.
 - **iOS**: `yarn verify:ios` (xcodebuild) needs binary slices in the repo's `capllama.xcframework`, which has none
   unless you run `yarn buildLib:ios` first (apps get them from the `v0.0.4` release); the example app has no Pods
   either. Without them, for a change in `ios/Sources`:
-  1. Run swiftlint (`yarn lint`, with the binary installed).
+  1. Run swiftlint (`yarn lint`). Install the binary first (`brew install swiftlint`): without it node-swiftlint
+     exits 0 and skips Swift silently. Fix lint by hand: `yarn fmt` re-indents whole Swift files.
   2. Typecheck the Swift against the prebuilt Capacitor/Cordova xcframeworks of `capacitor-swift-pm` (`-F` to their
      simulator slices; stubs mirroring Capacitor and `CAPLlama.h` if those are unavailable):
 
@@ -53,13 +54,13 @@ the parts with content; the other sections apply to both.
 
 ## Gotchas
 
-- The context lifecycle of the root `AGENTS.md` is a web/Electron guarantee; native only rejects registered ids with
+- The context lifecycle of ADR 0004 is a web/Electron guarantee; native only rejects registered ids with
   `Context already exists` (gaps in follow-ups, Native).
 
 ## Example app
 
 - In `example-app/`: `yarn sync:android|ios`, then `yarn open:android|ios`. The model field takes an absolute GGUF
-  path (prefill: root `AGENTS.md`, `example-app/`).
+  path (prefill: `.env.local`, see `example-app/README.md`).
 
 ## See also
 
