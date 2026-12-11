@@ -15,17 +15,20 @@ import type {
 /** How long releaseContext waits for the aborted completion to build its partial result before freeing the model. */
 const RELEASE_COMPLETION_TIMEOUT_MS = 5000;
 
-/** Waits until `promise` settles (whatever the outcome) or `ms` elapse. */
-async function settledWithin(promise: Promise<unknown>, ms: number): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, ms);
+/**
+ * Resolves once `promise` settles or `ms` elapse, whichever comes first. Never rejects: the outcome of `promise` is
+ * not needed, only that it is done. It does not stop `promise` (the caller aborts it beforehand); it only bounds the
+ * wait, and clears its timer when `promise` settles first.
+ */
+function settledWithin(promise: Promise<unknown>, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    promise.then(done, done);
   });
-  try {
-    await Promise.race([promise.then(noop, noop), timeout]);
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 function noop(): void {
