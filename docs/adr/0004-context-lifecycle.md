@@ -16,12 +16,16 @@ create two plugin instances when the first calls were concurrent. Native already
 ## Decision
 
 - **Unique ids.** `initContext` rejects with "Context already exists", before loading anything, when the id is
-  registered or still initializing (`pendingInits: Map<id, { promise, controller }>`, checked before the first
-  `await`). A load
-  failure leaves nothing loaded (web exits the wllama instance; Electron disposes the model) and the id free.
-  `LlamaContext.from` reserves its id synchronously (`contextCounter++`) and passes it to the constructor, whose
-  `id` parameter is optional. The web loader in `src/CapacitorLlama.ts` is memoized (cleared on rejection) so all
-  calls share one `CapacitorLlamaWeb`.
+  registered or still initializing (checked before the first `await`, see "State per id"). A load failure leaves
+  nothing loaded (web exits the wllama instance; Electron disposes the model) and the id free. `LlamaContext.from`
+  reserves its id synchronously (`contextCounter++`) and passes it to the constructor, whose `id` parameter is
+  optional. The web loader in `src/CapacitorLlama.ts` is memoized (cleared on rejection) so all calls share one
+  `CapacitorLlamaWeb`.
+- **State per id.** `slots: Map<id, ContextSlot>` says what holds each id: `{ state: 'loading', promise, controller }`
+  (an `initContext` in progress) or `{ state: 'ready', … }` (the loaded context, with its pending completion's
+  controller). A successful load replaces its `loading` slot with the `ready` one, so an id is never in two states.
+  Releases stay outside the slots (`pendingReleases`, `releasesInFlight`): a release frees the id before its first
+  `await`, so it belongs to the old context while a new `initContext` may already hold the id.
 - **One `Llama` per process (Electron).** `getLlama()` does not cache, so the promise is cached at module level,
   cleared if it rejects, and replaced if the resolved instance was disposed. Models and contexts are created from
   it; it is never disposed on release.
@@ -29,8 +33,8 @@ create two plugin instances when the first calls were concurrent. Native already
   unregisters the context, then frees it: web awaits `wllama.exit()`; Electron disposes the context, waits up to
   5 s for the aborted completion to build its result (it needs the model to detokenize), then disposes the model.
   Concurrent releases of one id share a promise and resolve once everything is freed.
-- **Release cancels a load.** A release on an initializing id, before its first `await`, removes the id from
-  `pendingInits` (the id is free at once: a new `initContext` with it passes, which is what a window reload needs)
+- **Release cancels a load.** A release on an initializing id, before its first `await`, removes the id's
+  slot (the id is free at once: a new `initContext` with it passes, which is what a window reload needs)
   and aborts the load through its `AbortController`; it resolves once the aborted load has unwound and freed what
   it allocated. The aborted `initContext` rejects with `Context released while loading: N` and never registers a
   context: the signal is checked after the last `await`, before registering, since the id may already belong to
@@ -52,6 +56,11 @@ create two plugin instances when the first calls were concurrent. Native already
 
 ## Alternatives considered
 
+- **One record per field** (`contexts[id]`, `pendingInits`, `completionAbortControllers`, …; the first
+  implementation): each release had to clear every record, and a loaded id was in both `contexts` and
+  `pendingInits` until its `initContext` returned.
+- **A `releasing` slot state** instead of `pendingReleases`: `initContext` would have to treat it as a free id and
+  overwrite it, which moves the complexity rather than removing it.
 - **Last-wins on duplicate ids** (previous web/Electron behaviour): leaks the replaced model and diverges from
   native.
 - **Build the partial result before disposal** instead of waiting for the aborted completion: would duplicate the

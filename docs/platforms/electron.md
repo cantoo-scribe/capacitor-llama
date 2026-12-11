@@ -13,16 +13,17 @@
 
 - **Prototype = IPC surface.** The bridge exposes every method of `ElectronLlama.prototype` to the renderer, TS
   `private` included. Keep the prototype equal to `CapacitorLlamaPlugin`: helpers are module-level functions taking
-  the plugin as first argument (`getContext(plugin, id)`), state lives in instance fields.
+  the plugin as first argument (`getReadySlot(plugin, id)`), state lives in instance fields.
 - **node-llama-cpp import.** At runtime, load it only through `loadNLC()`, which memoizes
   `Function('return import("node-llama-cpp")')()` (the bundle is CJS, the library ESM-only); use `import type`
   otherwise.
 - **One `Llama` per process** (`getSharedLlama`): dispose models and contexts, never the `Llama`.
-- **Context lifecycle** (contract in the root `AGENTS.md`): state lives in `contexts[id]`, `pendingInits`,
-  `pendingReleases`, `releasesInFlight`, `completionAbortControllers` and `pendingCompletions`. `performRelease`
-  disposes the context, waits up to `RELEASE_COMPLETION_TIMEOUT_MS` (5 s) for the aborted completion to settle (its
-  partial result needs the model), then disposes the model. Aborting a load goes through node-llama-cpp's
-  `loadSignal` / `createSignal`.
+- **Context lifecycle** (rules in [ADR 0004](../adr/0004-context-lifecycle.md)): state lives in `slots` (one per
+  id: a load in progress, or the loaded context with its pending completion), `pendingReleases` and
+  `releasesInFlight`.
+  `performRelease` disposes the context, waits up to `RELEASE_COMPLETION_TIMEOUT_MS` (5 s) for the aborted
+  completion to settle (its partial result needs the model), then disposes the model. Aborting a load goes through
+  node-llama-cpp's `loadSignal` / `createSignal`.
 - **Bridge context ownership.** `setupCapacitorPlugins.js` records the context ids each `webContents` creates and
   releases them on reload/navigation, renderer crash and close. It relies on `releaseContext` unregistering a
   loaded context, or freeing an initializing id, before its first `await`: keep that ordering.
@@ -47,7 +48,7 @@
   (`src/js/conformance.js`), run `yarn build && rm -rf electron/app && cp -R dist electron/app` in `example-app/`.
 - Electron stays pinned to `31.4.0` in `example-app/electron/package.json` (Gatekeeper blocks 31.7.7); upgrade
   only to a build that passes Gatekeeper.
-- The model field takes an absolute GGUF path (prefill: root `AGENTS.md`, `example-app/`).
+- The model field takes an absolute GGUF path (prefill: `.env.local`, see `example-app/README.md`).
 
 ## See also
 

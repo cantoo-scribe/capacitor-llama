@@ -14,9 +14,10 @@
 - Build `detokenize` / `getVocab` from `tokenize(ids, { withPieces: true })`.
 - On a failure after `new Wllama(...)`, `exit()` the instance.
 - Bump `@wllama/wllama` and `@wllama/wllama-compat` together to the same exact version.
-- Context lifecycle (contract in the root `AGENTS.md`): state lives in `wllamas[id]`, `pendingInits`,
-  `pendingReleases`, `releasesInFlight` and `completionAbortControllers`. Releasing frees with `wllama.exit()`;
-  aborting a load aborts the download (`signal` of `loadModelFromUrl`) and calls `wllama.exit()`.
+- Context lifecycle (rules in [ADR 0004](../adr/0004-context-lifecycle.md)): state lives in `slots` (one per id: a
+  load in progress, or the wllama instance with its vocabulary and completion controller), `pendingReleases` and
+  `releasesInFlight`. Releasing frees with `wllama.exit()`; aborting a load aborts the download (`signal` of
+  `loadModelFromUrl`) and calls `wllama.exit()`.
 
 ## Verify
 

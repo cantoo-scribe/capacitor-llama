@@ -63,17 +63,26 @@ type ServerRawChunk = Omit<RawCompletionChunk, 'choices'> & {
 };
 
 /** An initContext in progress: its load, and the controller that cancels it (releaseContext, releaseAllContexts). */
-type PendingInit = { promise: Promise<NativeLlamaContext>; controller: AbortController };
+type LoadingSlot = { state: 'loading'; promise: Promise<NativeLlamaContext>; controller: AbortController };
+
+/** A loaded context. */
+type ReadySlot = {
+  state: 'ready';
+  wllama: Wllama;
+  /** Its vocabulary, built on first use (see loadVocab). */
+  vocab?: Promise<VocabInfo>;
+  /** The controller of its pending completion, which stopCompletion and releaseContext abort. */
+  completionController?: AbortController;
+};
+
+type ContextSlot = LoadingSlot | ReadySlot;
 
 export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin {
-  wllamas: Record<number, Wllama> = {};
-  vocabs: Record<number, Promise<VocabInfo>> = {};
-  completionAbortControllers: Record<number, AbortController> = {};
   /**
-   * The initContext in progress of each id: a concurrent initContext with the same id is rejected, and
-   * releaseContext/releaseAllContexts cancel it through `controller`.
+   * What holds each id: a load in progress or a loaded context. A concurrent initContext with a held id is rejected;
+   * releaseContext removes the slot before its first await, so the id is free at once.
    */
-  pendingInits = new Map<number, PendingInit>();
+  slots = new Map<number, ContextSlot>();
   /** The releaseContext in progress of each id, shared by concurrent calls. */
   pendingReleases = new Map<number, Promise<void>>();
   /**
@@ -87,23 +96,28 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
     const { id } = options;
     // Like native: an id is unique per live context. Checked before any await, so that two concurrent calls with
     // the same id cannot both load a model.
-    if (this.wllamas[id] || this.pendingInits.has(id)) throw new Error('Context already exists');
+    if (this.slots.has(id)) throw new Error('Context already exists');
     // A release of a previous context with this id may still be exiting its instance: a later releaseContext
     // targets this new context, not that release (releaseAllContexts still waits for it, see releasesInFlight).
     this.pendingReleases.delete(id);
     const controller = new AbortController();
-    const pending: PendingInit = { promise: this.loadContext(options, controller.signal), controller };
-    this.pendingInits.set(id, pending);
+    const loading: LoadingSlot = {
+      state: 'loading',
+      promise: this.loadContext(options, controller.signal),
+      controller,
+    };
+    this.slots.set(id, loading);
     try {
-      return await pending.promise;
+      return await loading.promise;
     } catch (error) {
       // Fresh error rather than the signal's reason (undefined before Safari 15.4): the abort surfaces as a download
       // abort, a terminated worker or the check before registering.
       if (controller.signal.aborted) throw new Error(`Context released while loading: ${id}`);
       throw error;
     } finally {
-      // A release may have freed the id already, and a new initContext taken it.
-      if (this.pendingInits.get(id) === pending) this.pendingInits.delete(id);
+      // On failure, frees the id, unless a release freed it already (and a new initContext may have taken it). On
+      // success, loadContext has replaced this slot with the loaded context.
+      if (this.slots.get(id) === loading) this.slots.delete(id);
     }
   }
 
@@ -191,8 +205,9 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
         },
       };
       // Released while loading: the id may already belong to a new initContext. The catch exits the instance.
+      // Not aborted: the id still holds this load's slot, replaced here by the loaded context.
       if (signal.aborted) throw new Error('aborted');
-      this.wllamas[options.id] = wllama;
+      this.slots.set(options.id, { state: 'ready', wllama });
       return context;
     } catch (error) {
       await wllama.exit().catch(noop);
@@ -217,16 +232,16 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
   }
 
   async completion(options: { id: number; params: CompletionParams }): Promise<NativeCompletionResult> {
-    const wllama = this.getWllama(options.id);
+    const slot = this.getReadySlot(options.id);
+    const { wllama } = slot;
     const controller = new AbortController();
-    this.completionAbortControllers[options.id] = controller;
+    slot.completionController = controller;
     try {
       return options.params.messages?.length
         ? await this.chatCompletion(options.id, wllama, options.params, controller.signal)
         : await this.rawCompletion(options.id, wllama, options.params, controller.signal);
     } finally {
-      if (this.completionAbortControllers[options.id] === controller)
-        delete this.completionAbortControllers[options.id];
+      if (slot.completionController === controller) slot.completionController = undefined;
     }
   }
 
@@ -423,7 +438,8 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
   }
 
   async stopCompletion(options: { id: number }): Promise<void> {
-    this.completionAbortControllers[options.id]?.abort();
+    const slot = this.slots.get(options.id);
+    if (slot?.state === 'ready') slot.completionController?.abort();
   }
 
   /**
@@ -448,28 +464,21 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
 
   private async performRelease(id: number): Promise<void> {
     // Everything up to the first await runs synchronously in releaseContext: the id is free when it returns.
-    const wllama = this.wllamas[id];
-    if (!wllama) {
-      const pending = this.pendingInits.get(id);
-      if (!pending) {
-        console.error('context not found:', id);
-        return;
-      }
-      // Still loading: free the id for a new initContext, cancel the load (its initContext rejects) and wait until
-      // its instance has exited.
-      this.pendingInits.delete(id);
-      pending.controller.abort();
-      await pending.promise.then(noop, noop);
+    const slot = this.slots.get(id);
+    if (!slot) {
+      console.error('context not found:', id);
       return;
     }
-    // Registered, but its initContext has not returned yet: it resolves, the id is free now.
-    this.pendingInits.delete(id);
+    this.slots.delete(id);
+    if (slot.state === 'loading') {
+      // Cancel the load (its initContext rejects) and wait until its instance has exited.
+      slot.controller.abort();
+      await slot.promise.then(noop, noop);
+      return;
+    }
     // A pending completion resolves with its partial output (see rawCompletion).
-    this.completionAbortControllers[id]?.abort();
-    delete this.wllamas[id];
-    delete this.vocabs[id];
-    delete this.completionAbortControllers[id];
-    await wllama.exit();
+    slot.completionController?.abort();
+    await slot.wllama.exit();
   }
 
   /**
@@ -478,12 +487,12 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
    */
   async releaseAllContexts(): Promise<void> {
     const inFlight = [...this.releasesInFlight];
-    const ids = new Set([...Object.keys(this.wllamas).map(Number), ...this.pendingInits.keys()]);
-    await Promise.allSettled([...inFlight, ...[...ids].map((id) => this.releaseContext({ id }))]);
+    const ids = [...this.slots.keys()];
+    await Promise.allSettled([...inFlight, ...ids.map((id) => this.releaseContext({ id }))]);
   }
 
   async tokenize(options: { id: number; text: string; specialTokens?: boolean }): Promise<{ tokens: number[] }> {
-    const tokens = await this.getWllama(options.id).tokenize(options.text, {
+    const tokens = await this.getReadySlot(options.id).wllama.tokenize(options.text, {
       addSpecial: false,
       parseSpecial: options.specialTokens,
     });
@@ -495,7 +504,7 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
    * built from the bytes of each piece and decoded once, with replacement characters.
    */
   async detokenize(options: { id: number; tokens: number[] }): Promise<{ text: string }> {
-    const wllama = this.getWllama(options.id);
+    const { wllama } = this.getReadySlot(options.id);
     if (!options.tokens.length) return { text: '' };
     const pieces = await wllama.tokenize(options.tokens, { addSpecial: false, withPieces: true });
     const encoder = new TextEncoder();
@@ -517,25 +526,27 @@ export class CapacitorLlamaWeb extends WebPlugin implements CapacitorLlamaPlugin
     return { vocab: [...vocab] };
   }
 
-  private getWllama(id: number): Wllama {
-    const wllama = this.wllamas[id];
-    if (!wllama) throw new Error(`Context not found: ${id}`);
-    return wllama;
+  /** The loaded context of `id`; an id still loading is not found, like an unknown one. */
+  private getReadySlot(id: number): ReadySlot {
+    const slot = this.slots.get(id);
+    if (slot?.state !== 'ready') throw new Error(`Context not found: ${id}`);
+    return slot;
   }
 
   /**
-   * Builds the vocabulary once per context (lazily: ~50 ms for GPT-2) and shares it between callers.
+   * Builds the vocabulary once per context (lazily: ~50 ms for GPT-2) and shares it between callers. A failed build
+   * is not cached.
    */
   private loadVocab(id: number): Promise<VocabInfo> {
-    let vocabInfo = this.vocabs[id];
-    if (!vocabInfo) {
-      vocabInfo = buildVocab(this.getWllama(id));
-      this.vocabs[id] = vocabInfo;
-      vocabInfo.catch(() => {
-        if (this.vocabs[id] === vocabInfo) delete this.vocabs[id];
+    const slot = this.getReadySlot(id);
+    if (!slot.vocab) {
+      const vocab = buildVocab(slot.wllama);
+      slot.vocab = vocab;
+      vocab.catch(() => {
+        if (slot.vocab === vocab) slot.vocab = undefined;
       });
     }
-    return vocabInfo;
+    return slot.vocab;
   }
 }
 

@@ -83,23 +83,32 @@ function getSharedLlama(nlc: { getLlama: () => Promise<Llama> }): Promise<Llama>
 }
 
 /** An initContext in progress: its load, and the controller that cancels it (releaseContext, releaseAllContexts). */
-type PendingInit = { promise: Promise<NativeLlamaContext>; controller: AbortController };
+type LoadingSlot = { state: 'loading'; promise: Promise<NativeLlamaContext>; controller: AbortController };
+
+/** A loaded context. */
+type ReadySlot = {
+  state: 'ready';
+  // eslint-disable-next-line @typescript-eslint/consistent-type-imports
+  context: import('node-llama-cpp').LlamaContext;
+  /**
+   * Its pending completion: stopCompletion and releaseContext abort it through `controller`; releaseContext waits
+   * for `promise`, its partial result, before freeing the model.
+   */
+  completion?: { controller: AbortController; promise: Promise<NativeCompletionResult> };
+};
+
+type ContextSlot = LoadingSlot | ReadySlot;
 
 /**
  * `@capacitor-community/electron` registers an IPC handler for every method of this class's prototype, callable from
  * the renderer: the prototype holds only the plugin API (`CapacitorLlamaPlugin`); the helpers are module functions.
  */
 export class ElectronLlama implements CapacitorLlamaPlugin {
-  // eslint-disable-next-line @typescript-eslint/consistent-type-imports
-  contexts: Record<number, import('node-llama-cpp').LlamaContext> = {};
-  completionAbortControllers: Record<number, AbortController> = {};
-  /** The pending completion of each context, so that releaseContext can wait for its partial result. */
-  pendingCompletions: Record<number, Promise<NativeCompletionResult>> = {};
   /**
-   * The initContext in progress of each id: a concurrent initContext with the same id is rejected, and
-   * releaseContext/releaseAllContexts cancel it through `controller`.
+   * What holds each id: a load in progress or a loaded context. A concurrent initContext with a held id is rejected;
+   * releaseContext removes the slot before its first await, so the id is free at once.
    */
-  pendingInits = new Map<number, PendingInit>();
+  slots = new Map<number, ContextSlot>();
   /** The releaseContext in progress of each id, shared by concurrent calls. */
   pendingReleases = new Map<number, Promise<void>>();
   /**
@@ -124,48 +133,50 @@ export class ElectronLlama implements CapacitorLlamaPlugin {
   }
 
   async completion(options: { id: number; params: CompletionParams }): Promise<NativeCompletionResult> {
-    const { id } = options;
-    const context = getContext(this, id);
+    const slot = getReadySlot(this, options.id);
     // Registered before any await, so that a stopCompletion (or releaseContext) issued right after completion()
     // aborts this completion.
-    const abortController = new AbortController();
-    this.completionAbortControllers[id] = abortController;
-    const run = runCompletion(this, options, context, abortController);
-    this.pendingCompletions[id] = run;
+    const controller = new AbortController();
+    const completion = { controller, promise: runCompletion(this, options, slot.context, controller) };
+    slot.completion = completion;
     try {
-      return await run;
+      return await completion.promise;
     } finally {
-      if (this.completionAbortControllers[id] === abortController) delete this.completionAbortControllers[id];
-      if (this.pendingCompletions[id] === run) delete this.pendingCompletions[id];
+      if (slot.completion === completion) slot.completion = undefined;
     }
   }
 
   async stopCompletion(options: { id: number }): Promise<void> {
-    const controller = this.completionAbortControllers[options.id];
-    if (controller) controller.abort();
+    const slot = this.slots.get(options.id);
+    if (slot?.state === 'ready') slot.completion?.controller.abort();
   }
 
   async initContext(options: ContextParams & { id: number }): Promise<NativeLlamaContext> {
     const { id } = options;
     // Like native: an id is unique per live context. Checked before any await, so that two concurrent calls with
     // the same id cannot both load a model.
-    if (this.contexts[id] || this.pendingInits.has(id)) throw new Error('Context already exists');
+    if (this.slots.has(id)) throw new Error('Context already exists');
     if (typeof options.model !== 'string') throw new Error('Blob models are only supported on web');
     // A release of a previous context with this id may still be freeing its model: a later releaseContext targets
     // this new context, not that release (releaseAllContexts still waits for it, see releasesInFlight).
     this.pendingReleases.delete(id);
     const controller = new AbortController();
-    const pending: PendingInit = { promise: loadContext(this, options, options.model, controller.signal), controller };
-    this.pendingInits.set(id, pending);
+    const loading: LoadingSlot = {
+      state: 'loading',
+      promise: loadContext(this, options, options.model, controller.signal),
+      controller,
+    };
+    this.slots.set(id, loading);
     try {
-      return await pending.promise;
+      return await loading.promise;
     } catch (error) {
       // Fresh error rather than the signal's reason: the abort may surface as any error of node-llama-cpp.
       if (controller.signal.aborted) throw new Error(`Context released while loading: ${id}`);
       throw error;
     } finally {
-      // A release may have freed the id already, and a new initContext taken it.
-      if (this.pendingInits.get(id) === pending) this.pendingInits.delete(id);
+      // On failure, frees the id, unless a release freed it already (and a new initContext may have taken it). On
+      // success, loadContext has replaced this slot with the loaded context.
+      if (this.slots.get(id) === loading) this.slots.delete(id);
     }
   }
 
@@ -195,12 +206,12 @@ export class ElectronLlama implements CapacitorLlamaPlugin {
    */
   async releaseAllContexts(): Promise<void> {
     const inFlight = [...this.releasesInFlight];
-    const ids = new Set([...Object.keys(this.contexts).map(Number), ...this.pendingInits.keys()]);
-    await Promise.allSettled([...inFlight, ...[...ids].map((id) => this.releaseContext({ id }))]);
+    const ids = [...this.slots.keys()];
+    await Promise.allSettled([...inFlight, ...ids.map((id) => this.releaseContext({ id }))]);
   }
 
   async detokenize(options: { id: number; tokens: number[] }): Promise<{ text: string }> {
-    const context = getContext(this, options.id);
+    const { context } = getReadySlot(this, options.id);
     // TODO: is this typecasting safe?
     return {
       text: context.model.detokenize(options.tokens as Token[], true),
@@ -208,14 +219,14 @@ export class ElectronLlama implements CapacitorLlamaPlugin {
   }
 
   async tokenize(options: { id: number; text: string; specialTokens?: boolean }): Promise<{ tokens: number[] }> {
-    const context = getContext(this, options.id);
+    const { context } = getReadySlot(this, options.id);
     return {
       tokens: context.model.tokenize(options.text, options.specialTokens),
     };
   }
 
   async getVocab(options: { id: number }): Promise<{ vocab: string[] }> {
-    const context = getContext(this, options.id);
+    const { context } = getReadySlot(this, options.id);
     const vocab: string[] = [];
     for (const token of context.model.iterateAllTokens()) {
       const rawText = context.model.detokenize([token]);
@@ -231,11 +242,11 @@ export class ElectronLlama implements CapacitorLlamaPlugin {
 // Helpers of ElectronLlama. Module functions rather than methods, so that they are not exposed over IPC (see the
 // class JSDoc).
 
-// eslint-disable-next-line @typescript-eslint/consistent-type-imports
-function getContext(plugin: ElectronLlama, id: number): import('node-llama-cpp').LlamaContext {
-  const context = plugin.contexts[id];
-  if (!context) throw new Error(`Context not found: ${id}`);
-  return context;
+/** The loaded context of `id`; an id still loading is not found, like an unknown one. */
+function getReadySlot(plugin: ElectronLlama, id: number): ReadySlot {
+  const slot = plugin.slots.get(id);
+  if (slot?.state !== 'ready') throw new Error(`Context not found: ${id}`);
+  return slot;
 }
 
 function emitToken(plugin: ElectronLlama, contextId: number, tokenResult: TokenData) {
@@ -480,10 +491,11 @@ async function loadContext(
       createSignal: signal,
     });
     // Released while loading (an abort that came too late for node-llama-cpp): the id may already belong to a new
-    // initContext. The catch disposes the model and its context.
+    // initContext. The catch disposes the model and its context. Not aborted: the id still holds this load's slot,
+    // replaced here by the loaded context.
     if (signal.aborted) throw new Error('aborted');
     const result = contextInfo(model);
-    plugin.contexts[options.id] = context;
+    plugin.slots.set(options.id, { state: 'ready', context });
     return result;
   } catch (error) {
     // Nothing is registered: free the model (and its context, if created), loaded for this context only.
@@ -552,32 +564,25 @@ function vocabSize(model: import('node-llama-cpp').LlamaModel): number {
 
 async function performRelease(plugin: ElectronLlama, id: number): Promise<void> {
   // Everything up to the first await runs synchronously in releaseContext: the id is free when it returns.
-  const context = plugin.contexts[id];
-  if (!context) {
-    const pending = plugin.pendingInits.get(id);
-    if (!pending) {
-      console.error('context not found:', id);
-      return;
-    }
-    // Still loading: free the id for a new initContext, cancel the load (its initContext rejects) and wait until it
-    // has freed what it allocated.
-    plugin.pendingInits.delete(id);
-    pending.controller.abort();
-    await pending.promise.then(noop, noop);
+  const slot = plugin.slots.get(id);
+  if (!slot) {
+    console.error('context not found:', id);
     return;
   }
-  // Registered, but its initContext has not returned yet: it resolves, the id is free now.
-  plugin.pendingInits.delete(id);
+  plugin.slots.delete(id);
+  if (slot.state === 'loading') {
+    // Cancel the load (its initContext rejects) and wait until it has freed what it allocated.
+    slot.controller.abort();
+    await slot.promise.then(noop, noop);
+    return;
+  }
+  const { context, completion } = slot;
   // A pending completion resolves with its partial output (see rawCompletion), like stopCompletion.
-  const pending = plugin.pendingCompletions[id];
-  plugin.completionAbortControllers[id]?.abort();
-  delete plugin.contexts[id];
-  delete plugin.completionAbortControllers[id];
-  delete plugin.pendingCompletions[id];
+  completion?.controller.abort();
   !context.disposed && (await context.dispose());
   // The aborted completion builds its partial result with the model (detokenize): let it settle first (bounded, in
   // case it never does), then free the model, which initContext loaded for this context only.
-  if (pending) await settledWithin(pending, RELEASE_COMPLETION_TIMEOUT_MS);
+  if (completion) await settledWithin(completion.promise, RELEASE_COMPLETION_TIMEOUT_MS);
   const { model } = context;
   !model.disposed && (await model.dispose());
 }
